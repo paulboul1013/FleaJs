@@ -1,0 +1,13 @@
+build*/
+
+# Local documentation and agent files
+*.[mM][dD]
+/docs/
+.plumb/
+.claude/
+.agents/
+.codex/
+
+# Local tai_ci integration
+/integration/
+/tai_ci/

@@ -1,0 +1,1131 @@
+#include "code.h"
+#include <ctype.h>
+#include <limits.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct Text {
+  struct Text *next;
+  char data[];
+} Text;
+typedef struct Loop {
+  struct Loop *outer;
+  int breaks, continues, scope, tries;
+} Loop;
+typedef enum { END, ID, NUMBER, STRING, PUNCT } Kind;
+typedef struct {
+  const char *start, *next;
+  int line;
+  Kind kind;
+  bool newline;
+  int previous_line;
+} Token;
+typedef enum {
+  TY_ANY,
+  TY_NUMBER,
+  TY_STRING,
+  TY_BOOLEAN,
+  TY_OBJECT,
+  TY_NULL,
+  TY_UNDEFINED,
+  TY_FUNCTION
+} Type;
+typedef struct {
+  struct Symbol *params;
+  Type result;
+  bool typed;
+} Signature;
+typedef struct Symbol {
+  struct Symbol *prev, *allocated;
+  char *name;
+  Type type, inferred;
+  Signature signature;
+  struct Symbol *next_param;
+  int scope;
+  Code *owner;
+} Symbol;
+typedef struct {
+  Ctx *c;
+  Code *root, *code;
+  const char *file;
+  Token t;
+  jmp_buf fail;
+  int depth, scope, tries, hoist, functions;
+  Loop *loop;
+  Symbol *symbols, *allocated;
+  Type value;
+  Signature callee, current;
+  bool returned;
+  int conditional;
+} Parser;
+
+void free_code(Ctx *c, Code *f) {
+  if (!f)
+    return;
+  for (int i = 0; i < f->count; i++)
+    if (f->ins[i].op == OP_STR && f->ins[i].literal)
+      JS_FreeValue(c, (V){.tag = STR, .o = f->ins[i].literal});
+    else if (f->ins[i].op == OP_FN)
+      free_code(c, f->ins[i].fn);
+  for (Text *t = f->strings, *next; t; t = next) {
+    next = t->next;
+    mem(c, t, 0);
+  }
+  mem(c, f->params, 0);
+  mem(c, f->ins, 0);
+  mem(c, f, 0);
+}
+static _Noreturn void error(Parser *p, const char *msg) {
+  fail(p->c, "SyntaxError", "%s:%d: %s", p->file, p->t.line, msg);
+  longjmp(p->fail, 1);
+}
+static void *resize(Parser *p, void *old, size_t n) {
+  void *q = mem(p->c, old, n);
+  if (!q)
+    longjmp(p->fail, 1);
+  return q;
+}
+// The script owns text shared with nested functions, including on parse
+// failure.
+static char *copy(Parser *p, const char *s, size_t n) {
+  Text *t = resize(p, NULL, sizeof(*t) + n + 1);
+  t->next = p->root->strings;
+  p->root->strings = t;
+  if (s)
+    memcpy(t->data, s, n);
+  t->data[n] = 0;
+  return t->data;
+}
+static void enter(Parser *p) {
+  if (++p->depth > 192)
+    error(p, "nesting limit");
+}
+static void advance(Parser *p) {
+  Token *t = &p->t;
+  const char *s = t->next;
+  t->previous_line = t->line;
+  t->newline = false;
+  for (;;) {
+    while (isspace((unsigned char)*s)) {
+      if (*s == '\n' || *s == '\r') {
+        t->newline = true;
+        if (*s == '\n' || s[1] != '\n')
+          t->line++;
+      }
+      s++;
+    }
+    if (!strncmp(s, "//", 2)) {
+      s += strcspn(s, "\r\n");
+      continue;
+    }
+    if (strncmp(s, "/*", 2))
+      break;
+    s += 2;
+    while (*s && strncmp(s, "*/", 2)) {
+      if (*s++ == '\n') {
+        t->line++;
+        t->newline = true;
+      }
+    }
+    if (!*s)
+      error(p, "unterminated comment");
+    s += 2;
+  }
+  t->start = s;
+  if (!*s)
+    t->kind = END;
+  else if (isalpha((unsigned char)*s) || *s == '_' || *s == '$' ||
+           (unsigned char)*s >= 128) {
+    t->kind = ID;
+    do
+      s++;
+    while (isalnum((unsigned char)*s) || *s == '_' || *s == '$' ||
+           (unsigned char)*s >= 128);
+  } else if (isdigit((unsigned char)*s) ||
+             (*s == '.' && isdigit((unsigned char)s[1]))) {
+    char *end;
+    strtod(s, &end);
+    s = end;
+    t->kind = NUMBER;
+  } else if (*s == '\'' || *s == '"') {
+    t->kind = STRING;
+    char quote = *s++;
+    while (*s && *s != quote) {
+      if (*s == '\n' || *s == '\r')
+        error(p, "newline in string");
+      if (*s == '\\' && s[1]) {
+        s++;
+        if (*s == '\n')
+          t->line++;
+      }
+      s++;
+    }
+    if (!*s)
+      error(p, "unterminated string");
+    s++;
+  } else {
+    static const char *ops[] = {
+        ">>>=", "===", "!==", ">>>", "<<=", ">>=", "**=", "==", "!=", "=>",
+        ">=",   "<=",  "++",  "--",  "+=",  "-=",  "*=",  "/=", "%=", "^=",
+        "|=",   "&=",  "&&",  "||",  "**",  "<<",  ">>",  NULL};
+    t->kind = PUNCT;
+    int i = 0;
+    while (ops[i] && strncmp(s, ops[i], strlen(ops[i])))
+      i++;
+    s += ops[i] ? strlen(ops[i]) : 1;
+  }
+  t->next = s;
+}
+static bool is(Parser *p, const char *s) {
+  return (size_t)(p->t.next - p->t.start) == strlen(s) &&
+         !memcmp(p->t.start, s, strlen(s));
+}
+static bool eat(Parser *p, const char *s) {
+  if (!is(p, s))
+    return false;
+  advance(p);
+  return true;
+}
+static void expect(Parser *p, const char *s) {
+  if (!eat(p, s))
+    error(p, s);
+}
+static char *take(Parser *p) {
+  char *s = copy(p, p->t.start, p->t.next - p->t.start);
+  advance(p);
+  return s;
+}
+static char *id(Parser *p) {
+  if (p->t.kind != ID)
+    error(p, "expected identifier");
+  return take(p);
+}
+static const char *const type_names[] = {"any",       "number",  "string",
+                                         "boolean",   "object",  "null",
+                                         "undefined", "Function"};
+static Type annotation(Parser *p, bool result) {
+  if (!eat(p, ":"))
+    return TY_ANY;
+  if (result && eat(p, "void"))
+    return TY_UNDEFINED;
+  for (size_t i = 0; i < sizeof type_names / sizeof *type_names; i++)
+    if (eat(p, type_names[i]))
+      return (Type)i;
+  error(p, "unknown type annotation");
+}
+static void check_type(Parser *p, Type expected, Type actual) {
+  if (expected == TY_OBJECT && actual == TY_FUNCTION)
+    return;
+  if (expected && actual && expected != actual) {
+    fail(p->c, "TypeError", "%s:%d: expected %s, got %s", p->file,
+         p->t.previous_line, type_names[expected], type_names[actual]);
+    longjmp(p->fail, 1);
+  }
+}
+static Symbol *lookup_symbol(Parser *p, const char *name) {
+  for (Symbol *s = p->symbols; s; s = s->prev)
+    if (!strcmp(name, s->name))
+      return s;
+  return NULL;
+}
+// Keep shadowing declarations as well as annotated bindings. The parser
+// owns these records only until compilation finishes (including on error).
+static Symbol *bind_type(Parser *p, char *name, Type type, bool var) {
+  Symbol **link = &p->symbols;
+  if (var)
+    while (*link && (*link)->owner == p->code && (*link)->scope)
+      link = &(*link)->prev;
+  Symbol *s = resize(p, NULL, sizeof *s);
+  *s = (Symbol){.prev = *link,
+                .allocated = p->allocated,
+                .name = name,
+                .type = type,
+                .scope = var ? 0 : p->scope,
+                .owner = p->code};
+  p->allocated = *link = s;
+  return s;
+}
+static unsigned hex(Parser *p, const char **ptr, int n) {
+  unsigned v = 0;
+  while (n--) {
+    int ch = (unsigned char)*(*ptr)++;
+    if (!isxdigit(ch))
+      error(p, "invalid escape");
+    v = v * 16 + (isdigit(ch) ? ch - '0' : tolower(ch) - 'a' + 10);
+  }
+  return v;
+}
+static char *literal(Parser *p, int *len) {
+  const char *s = p->t.start + 1, *end = p->t.next - 1;
+  char *out = copy(p, NULL, end - s), *d = out;
+  while (s < end) {
+    char ch = *s++;
+    if (ch != '\\') {
+      *d++ = ch;
+      continue;
+    }
+    ch = *s++;
+    const char *esc = "bfnrtv0", *at = strchr(esc, ch);
+    if (at)
+      *d++ = "\b\f\n\r\t\v\0"[at - esc];
+    else if (ch == 'x' || ch == 'u') {
+      unsigned v = hex(p, &s, ch == 'x' ? 2 : 4);
+      if (v < 128)
+        *d++ = v;
+      else {
+        if (v < 2048)
+          *d++ = 192 | (v >> 6);
+        else {
+          *d++ = 224 | (v >> 12);
+          *d++ = 128 | ((v >> 6) & 63);
+        }
+        *d++ = 128 | (v & 63);
+      }
+    } else if (ch != '\n')
+      *d++ = ch;
+  }
+  *d = 0;
+  *len = d - out;
+  advance(p);
+  return out;
+}
+static int emit(Parser *p, Op op, int i, char *s) {
+  Code *f = p->code;
+  if (op == OP_LOAD && s) {
+    if (!strcmp(s, "arguments"))
+      f->needs_arguments = true;
+  }
+  if (f->count == f->cap) {
+    if (f->cap > INT_MAX / 2)
+      error(p, "program too large");
+    f->cap = f->cap ? 2 * f->cap : 16;
+    f->ins = resize(p, f->ins, sizeof(Ins) * f->cap);
+  }
+  f->ins[f->count] = (Ins){.op = op, .line = p->t.line, .i = i, .s = s};
+  return f->count++;
+}
+static int op(Parser *p, Op o) { return emit(p, o, 0, NULL); }
+static Ins *last(Parser *p) { return &p->code->ins[p->code->count - 1]; }
+static void patch(Parser *p, int idx) { p->code->ins[idx].i = p->code->count; }
+static void text(Parser *p, char *s) { emit(p, OP_STR, strlen(s), s); }
+static void regex(Parser *p) {
+  const char *start = p->t.start + 1, *s = start;
+  bool cls = false;
+  while (*s && (*s != '/' || cls)) {
+    if (*s == '\n' || *s == '\r')
+      error(p, "newline in regex");
+    if (*s == '\\' && s[1])
+      s++;
+    else if (*s == '[')
+      cls = true;
+    else if (*s == ']')
+      cls = false;
+    s++;
+  }
+  if (!*s)
+    error(p, "unterminated regex");
+  const char *end = s++;
+  while (isalpha((unsigned char)*s))
+    s++;
+  char *r = copy(p, start, s - start);
+  r[end - start] = 0;
+  emit(p, OP_REGEX, 0, r);
+  p->t.next = s;
+  advance(p);
+}
+static Op expr(Parser *, int);
+static void statement(Parser *);
+static void body(Parser *p) {
+  expect(p, "{");
+  while (!eat(p, "}"))
+    statement(p);
+}
+// Declaration triples live at their source position until all branches
+// are patched. Move them to the front and translate absolute targets once.
+static void hoist_declarations(Parser *p) {
+  Code *f = p->code;
+  // A break or continue may precede the first declaration in its block.
+  // Resolve those exits once we know which blocks need an environment.
+  for (int pc = 0; pc < f->count; pc++) {
+    Ins *i = &f->ins[pc];
+    if (i->op == OP_LEAVE && i->i && f->ins[i->i - 1].op == OP_NOP)
+      i->op = OP_NOP;
+  }
+  if (!p->hoist)
+    return;
+  Ins *sorted = resize(p, NULL, sizeof(Ins) * f->count);
+  int front = 0, body_start = p->hoist;
+  for (int pc = 0; pc < f->count;) {
+    Ins *i = f->ins + pc;
+    int target = body_start;
+    if ((i->op == OP_FN || i->op == OP_UNDEF) && i->i == 1) {
+      i->i = 0;
+      memcpy(sorted + front, i, 3 * sizeof(Ins));
+      front += 3;
+      pc += 3;
+    } else {
+      sorted[body_start] = *i;
+      pc++;
+      body_start++;
+    }
+    // After copying the original line, reuse this field as a relocation table.
+    i->line = target;
+  }
+  for (int i = p->hoist; i < f->count; i++) {
+    Ins *ins = sorted + i;
+    if ((ins->op == OP_JUMP || ins->op == OP_JF || ins->op == OP_JT ||
+         ins->op == OP_TRY) &&
+        ins->i < f->count)
+      ins->i = f->ins[ins->i].line;
+  }
+  mem(p->c, f->ins, 0);
+  f->ins = sorted;
+  f->cap = f->count;
+}
+static Signature function(Parser *p, char *name, bool arrow, char *single) {
+  Signature parent = p->current;
+  bool returned = p->returned;
+  p->returned = false;
+  Signature sig = {0};
+  Symbol **param = &sig.params;
+  Symbol *saved = p->symbols;
+  Code *outer = p->code;
+  Loop *loop = p->loop;
+  int scope = p->scope, tries = p->tries, hoist = p->hoist;
+  p->functions++;
+  op(p, OP_FN);
+  Code *f = resize(p, NULL, sizeof(*f));
+  *f = (Code){.name = name, .arrow = arrow, .owner = p->root};
+  last(p)->fn = f;
+  p->code = f;
+  p->loop = NULL;
+  p->scope = p->tries = p->hoist = 0;
+  Symbol *recursive = name ? bind_type(p, name, TY_ANY, false) : NULL;
+  if (!single)
+    expect(p, "(");
+  if (single || !eat(p, ")")) {
+    int cap = 4;
+    f->params = resize(p, NULL, sizeof(char *) * cap);
+    do {
+      if (f->argc == cap) {
+        cap *= 2;
+        f->params = resize(p, f->params, sizeof(char *) * cap);
+      }
+      char *arg = single ? single : id(p);
+      f->params[f->argc++] = arg;
+      sig.typed |= !single && is(p, ":");
+      Type type = single ? TY_ANY : annotation(p, false);
+      *param = bind_type(p, arg, type, false);
+      param = &(*param)->next_param;
+    } while (!single && eat(p, ",") && !is(p, ")"));
+    if (!single)
+      expect(p, ")");
+  }
+  sig.typed |= !single && is(p, ":");
+  sig.result = single ? TY_ANY : annotation(p, true);
+
+  if (recursive)
+    recursive->signature = sig;
+  p->current = sig;
+  if (arrow)
+    expect(p, "=>");
+  if (arrow && !is(p, "{")) {
+    expr(p, 2);
+    check_type(p, sig.result, p->value);
+    op(p, OP_RETURN);
+  } else {
+    body(p);
+    if (!p->returned)
+      check_type(p, sig.result, TY_UNDEFINED);
+  }
+  p->returned = returned;
+  p->current = parent;
+  hoist_declarations(p);
+  if (f->arrow && f->needs_arguments)
+    outer->needs_arguments = true;
+  p->symbols = saved;
+  p->code = outer;
+  p->scope = scope;
+  p->loop = loop;
+  p->tries = tries;
+  p->hoist = hoist;
+  return sig;
+}
+static bool arrow_params(Parser *p) {
+  Token save = p->t;
+  bool annotated = false;
+  advance(p);
+  while (p->t.kind == ID) {
+    advance(p);
+    if (eat(p, ":") && p->t.kind == ID) {
+      annotated = true;
+      advance(p);
+    }
+    if (!eat(p, ","))
+      break;
+  }
+  bool result = eat(p, ")");
+  // In cond ? (x) : y => y the colon belongs to the conditional.
+  if (result && (annotated || !p->conditional) && eat(p, ":") &&
+      p->t.kind == ID)
+    advance(p);
+  result = result && is(p, "=>");
+  p->t = save;
+  return result;
+}
+static void check_arity(Parser *p, Signature sig, int count) {
+  if (!sig.typed)
+    return;
+  int expected = 0;
+  for (Symbol *s = sig.params; s; s = s->next_param)
+    expected++;
+  if (count != expected) {
+    fail(p->c, "TypeError", "%s:%d: expected %d arguments, got %d", p->file,
+         p->t.line, expected, count);
+    longjmp(p->fail, 1);
+  }
+}
+static int arguments(Parser *p, Signature sig) {
+  Symbol *arg = sig.params;
+  int n = 0;
+  expect(p, "(");
+  while (!is(p, ")")) {
+    expr(p, 2);
+    if (arg) {
+      check_type(p, arg->type, p->value);
+      arg = arg->next_param;
+    }
+    n++;
+    if (!eat(p, ","))
+      break;
+  }
+
+  expect(p, ")");
+  return n;
+}
+static void collection(Parser *p, bool arr) {
+  advance(p);
+  op(p, arr ? OP_ARRAY : OP_OBJ);
+  int idx = 0;
+  const char *end = arr ? "]" : "}";
+  while (!eat(p, end)) {
+    op(p, OP_DUP);
+    if (arr) {
+      op(p, OP_NUM);
+      last(p)->n = idx++;
+      if (is(p, ","))
+        op(p, OP_UNDEF);
+      else
+        expr(p, 2);
+    } else {
+      char *k = NULL;
+      if (eat(p, "[")) {
+        expr(p, 1);
+        expect(p, "]");
+      } else if (p->t.kind == STRING) {
+        int len;
+        char *s = literal(p, &len);
+        emit(p, OP_STR, len, s);
+      } else if (p->t.kind == NUMBER)
+        text(p, take(p));
+      else {
+        k = id(p);
+        text(p, k);
+      }
+      if (eat(p, ":"))
+        expr(p, 2);
+      else if (is(p, "("))
+        function(p, k, false, NULL);
+      else if (k)
+        emit(p, OP_LOAD, 0, k);
+      else
+        error(p, "expected property value");
+    }
+    op(p, OP_SET);
+    op(p, OP_POP);
+    if (!eat(p, ",")) {
+      expect(p, end);
+      break;
+    }
+  }
+}
+static Ins reference(Parser *p, Op ref) {
+  if (ref != OP_GET && ref != OP_LOAD)
+    error(p, "invalid assignment target");
+  Ins ins = *last(p);
+  p->code->count--;
+  return ins;
+}
+// Inference informs reads. Only annotations constrain writes, leaving
+// untyped JavaScript errors (including writes to const) to the VM.
+static Type write_type(Parser *p, Ins target) {
+  Symbol *s = target.op == OP_LOAD ? lookup_symbol(p, target.s) : NULL;
+  return s ? s->type : TY_ANY;
+}
+static void update(Parser *p, Op ref, int amount) {
+  Ins ins = reference(p, ref);
+  check_type(p, TY_NUMBER, write_type(p, ins));
+  emit(p, OP_UPDATE, amount, ins.s);
+  advance(p);
+}
+static Op primary(Parser *p) {
+  Type value = TY_ANY;
+  Signature callee = {0};
+  Op ref = OP_POP;
+  p->callee = callee;
+  if (is(p, "++") || is(p, "--")) {
+    int delta = is(p, "++") ? 1 : -1;
+    advance(p);
+    Ins ins = reference(p, expr(p, 15));
+    check_type(p, TY_NUMBER, write_type(p, ins));
+    p->value = TY_NUMBER;
+    emit(p, OP_UPDATE, delta, ins.s);
+    return ref;
+  }
+  if (is(p, "!") || is(p, "~") || is(p, "+") || is(p, "-") || is(p, "typeof") ||
+      is(p, "void") || is(p, "delete")) {
+    char *s = take(p);
+    Op operand = expr(p, 15);
+    if (!strcmp(s, "delete")) {
+      if (operand != OP_GET)
+        error(p, "delete requires property");
+      last(p)->op = OP_DEL;
+    } else {
+      if (!strcmp(s, "typeof") && operand == OP_LOAD)
+        last(p)->i = 1;
+      emit(p, OP_UNARY, 0, s);
+    }
+    p->callee = (Signature){0};
+    p->value = !strcmp(s, "typeof")                      ? TY_STRING
+               : !strcmp(s, "void")                      ? TY_UNDEFINED
+               : !strcmp(s, "!") || !strcmp(s, "delete") ? TY_BOOLEAN
+                                                         : TY_NUMBER;
+    return ref;
+  }
+  bool construct = eat(p, "new");
+  if (is(p, "(") && arrow_params(p)) {
+    callee = function(p, NULL, true, NULL);
+    value = TY_FUNCTION;
+  } else if (eat(p, "(")) {
+    ref = expr(p, 1);
+    value = p->value;
+    callee = p->callee;
+    expect(p, ")");
+  } else if (is(p, "[") || is(p, "{")) {
+    collection(p, is(p, "["));
+    value = TY_OBJECT;
+  } else if (eat(p, "function")) {
+    char *name = p->t.kind == ID ? id(p) : NULL;
+    callee = function(p, name, false, NULL);
+    value = TY_FUNCTION;
+    last(p)->fn->needs_name = name != NULL;
+  } else if (is(p, "/") || is(p, "/="))
+    regex(p);
+  else if (p->t.kind == NUMBER) {
+    op(p, OP_NUM);
+    value = TY_NUMBER;
+    last(p)->n = strtod(p->t.start, NULL);
+    advance(p);
+  } else if (p->t.kind == STRING) {
+    value = TY_STRING;
+    int len;
+    char *s = literal(p, &len);
+    emit(p, OP_STR, len, s);
+  } else if (is(p, "true") || is(p, "false")) {
+    value = TY_BOOLEAN;
+    emit(p, OP_BOOL, is(p, "true"), NULL);
+    advance(p);
+  } else if (eat(p, "this"))
+    op(p, OP_THIS);
+  else if (eat(p, "null")) {
+    value = TY_NULL;
+    op(p, OP_NULL);
+  } else if (eat(p, "undefined")) {
+    value = TY_UNDEFINED;
+    op(p, OP_UNDEF);
+  } else {
+    char *name = id(p);
+    if (is(p, "=>")) {
+      callee = function(p, NULL, true, name);
+      value = TY_FUNCTION;
+    } else {
+      Symbol *binding = lookup_symbol(p, name);
+      if (binding) {
+        value = binding->type ? binding->type : binding->inferred;
+        callee = binding->signature;
+      }
+      emit(p, OP_LOAD, 0, name);
+      ref = OP_LOAD;
+    }
+  }
+  for (;;) {
+    if (eat(p, ".")) {
+      text(p, id(p));
+      op(p, OP_GET);
+      ref = OP_GET;
+    } else if (eat(p, "[")) {
+      expr(p, 1);
+      expect(p, "]");
+      op(p, OP_GET);
+      ref = OP_GET;
+    } else if (construct) {
+      int n = is(p, "(") ? arguments(p, callee) : 0;
+      check_arity(p, callee, n);
+      emit(p, OP_NEW, n, NULL);
+      construct = false;
+      ref = OP_POP;
+    } else if (is(p, "(")) {
+      if (ref == OP_GET)
+        last(p)->op = OP_METHOD;
+      else {
+        op(p, OP_UNDEF);
+        op(p, OP_SWAP);
+      }
+      int n = arguments(p, callee);
+      check_arity(p, callee, n);
+      emit(p, OP_CALL, n, NULL);
+      ref = OP_POP;
+      value = callee.result;
+      callee = (Signature){0};
+      continue;
+    } else
+      break;
+    value = TY_ANY;
+    callee = (Signature){0};
+  }
+  if (!p->t.newline && (is(p, "++") || is(p, "--"))) {
+    value = TY_NUMBER;
+    update(p, ref, is(p, "++") ? 2 : -2);
+    ref = OP_POP;
+  }
+  p->value = value;
+  p->callee = callee;
+  return ref;
+}
+static int precedence(Parser *p) {
+  static const char *groups[] = {NULL,
+                                 ",",
+                                 "= += -= *= /= %= &= |= ^= <<= >>= >>>= **=",
+                                 "?",
+                                 "||",
+                                 "&&",
+                                 "|",
+                                 "^",
+                                 "&",
+                                 "== === != !==",
+                                 "< <= > >= instanceof in",
+                                 "<< >> >>>",
+                                 "+ -",
+                                 "* / %",
+                                 "**"};
+  size_t len = p->t.next - p->t.start;
+  if (!len || len > 10)
+    return 0;
+  for (int i = 1; i <= 14; i++)
+    for (const char *s = groups[i]; *s;) {
+      size_t n = strcspn(s, " ");
+      if (n == len && !memcmp(s, p->t.start, n))
+        return i;
+      s += n;
+      if (*s)
+        s++;
+    }
+  return 0;
+}
+static Type binary_type(const char *op, Type a, Type b) {
+  if (strchr("!=<>", *op) || !strcmp(op, "in") || !strcmp(op, "instanceof")) {
+    if (!strcmp(op, "<<") || !strcmp(op, ">>") || !strcmp(op, ">>>"))
+      return TY_NUMBER;
+    return TY_BOOLEAN;
+  }
+  if (!strcmp(op, "+")) {
+    if (a == TY_STRING || b == TY_STRING)
+      return TY_STRING;
+    if (!a || !b || a == TY_OBJECT || b == TY_OBJECT)
+      return TY_ANY;
+  }
+  return TY_NUMBER;
+}
+// A reference ends in LOAD or GET until the next operator resolves its use.
+static Op expr(Parser *p, int min) {
+  enter(p);
+  Op ref = primary(p);
+  for (;;) {
+    int prec = precedence(p);
+    if (prec < min)
+      break;
+    Type left = p->value;
+    if (prec == 1) {
+      advance(p);
+      op(p, OP_POP);
+      expr(p, 2);
+    } else if (prec == 2) {
+      Ins target = reference(p, ref);
+      char *s = take(p);
+      bool compound = s[1] != 0;
+      if (compound) {
+        if (ref == OP_GET) {
+          op(p, OP_DUP2);
+          op(p, OP_GET);
+        } else
+          emit(p, OP_LOAD, 0, target.s);
+      }
+      expr(p, 2);
+      if (compound) {
+        s[strlen(s) - 1] = 0;
+        p->value = binary_type(s, left, p->value);
+        emit(p, OP_BINARY, 0, s);
+      }
+      check_type(p, write_type(p, target), p->value);
+      emit(p, ref == OP_GET ? OP_SET : OP_STORE, 0, target.s);
+    } else if (prec == 3) {
+      advance(p);
+      int no = op(p, OP_JF);
+      p->conditional++;
+      expr(p, 2);
+      p->conditional--;
+      Type yes = p->value;
+      expect(p, ":");
+      int end = op(p, OP_JUMP);
+      patch(p, no);
+      expr(p, 2);
+      if (yes != p->value)
+        p->value = TY_ANY;
+      patch(p, end);
+    } else if (prec <= 5) {
+      advance(p);
+      op(p, OP_DUP);
+      int end = op(p, prec == 4 ? OP_JT : OP_JF);
+      op(p, OP_POP);
+      expr(p, prec + 1);
+      if (left != p->value)
+        p->value = TY_ANY;
+      patch(p, end);
+    } else {
+      char *s = take(p);
+      expr(p, prec + (prec != 14));
+      p->value = binary_type(s, left, p->value);
+      emit(p, OP_BINARY, 0, s);
+    }
+    ref = OP_POP;
+    p->callee = (Signature){0};
+  }
+  p->depth--;
+  return ref;
+}
+static void semi(Parser *p) {
+  if (!eat(p, ";") && !p->t.newline && p->t.kind != END && !is(p, "}"))
+    error(p, "expected semicolon");
+}
+static void paren(Parser *p) {
+  expect(p, "(");
+  expr(p, 1);
+  expect(p, ")");
+}
+static int declaration(Parser *p) {
+  if (eat(p, "var"))
+    return 2;
+  if (eat(p, "const"))
+    return 1;
+  if (eat(p, "let"))
+    return 0;
+  return -1;
+}
+static void define_name(Parser *p, int kind, char *name) {
+  if (p->scope && (kind == 0 || kind == 1))
+    p->code->ins[p->scope - 1].op = OP_ENTER;
+  emit(p, kind < 0 ? OP_STORE : OP_DEF, kind, name);
+  op(p, OP_POP);
+}
+static void predeclare(Parser *p, char *name) {
+  emit(p, OP_UNDEF, 1, NULL);
+  define_name(p, 3, name);
+  p->hoist += 3;
+}
+static void bindings(Parser *p, int kind, char *name) {
+  for (;;) {
+    bool infer = kind == 1 && !is(p, ":");
+    Type type = annotation(p, false);
+    Symbol *binding = bind_type(p, name, type, kind == 2);
+    if (kind == 2)
+      predeclare(p, name);
+    if (eat(p, "=")) {
+      expr(p, 2);
+      check_type(p, type, p->value);
+      if (infer)
+        binding->inferred = p->value;
+      binding->signature = p->callee;
+      define_name(p, kind, name);
+    } else if (kind == 1)
+      error(p, "missing initializer");
+    else if (kind != 2) {
+      op(p, OP_UNDEF);
+      define_name(p, kind, name);
+    }
+    if (!eat(p, ","))
+      break;
+    name = id(p);
+  }
+}
+static void scope(Parser *p) {
+  // One-based instruction indices link each scope to its parent.
+  p->scope = emit(p, OP_NOP, p->scope, NULL) + 1;
+}
+static void leave(Parser *p) {
+  while (p->symbols && p->symbols->owner == p->code &&
+         p->symbols->scope == p->scope)
+    p->symbols = p->symbols->prev;
+  emit(p, OP_LEAVE, p->scope, NULL);
+  p->scope = p->code->ins[p->scope - 1].i;
+}
+static void link_jumps(Parser *p, int j, int dest) {
+  while (j >= 0) {
+    Ins *i = p->code->ins + j;
+    j = i->i;
+    i->i = dest;
+  }
+}
+static void loop_body(Parser *p, int next, bool post) {
+  Loop loop = {p->loop, -1, -1, p->scope, p->tries};
+  p->loop = &loop;
+  statement(p);
+  if (post) {
+    link_jumps(p, loop.continues, p->code->count);
+    expect(p, "while");
+    paren(p);
+    eat(p, ";");
+    emit(p, OP_JT, next, NULL);
+  } else {
+    link_jumps(p, loop.continues, next);
+    emit(p, OP_JUMP, next, NULL);
+  }
+  link_jumps(p, loop.breaks, p->code->count);
+  p->loop = loop.outer;
+}
+static void for_each(Parser *p, int kind, char *name, bool values) {
+  if (kind == 2)
+    predeclare(p, name);
+  expr(p, 1);
+  expect(p, ")");
+  op(p, values ? OP_REQUIRE_ARRAY : OP_KEYS);
+  define_name(p, 0, "#items");
+  op(p, OP_NUM);
+  last(p)->n = 0;
+  define_name(p, 0, "#index");
+  bool lexical = kind == 0 || kind == 1;
+  int next = p->code->count;
+  if (lexical) {
+    int first = op(p, OP_JUMP);
+    next = op(p, OP_LEAVE); // Release the previous iteration on continue.
+    patch(p, first);
+  }
+  emit(p, OP_LOAD, 0, "#index");
+  emit(p, OP_LOAD, 0, "#items");
+  text(p, "length");
+  op(p, OP_GET);
+  emit(p, OP_BINARY, 0, "<");
+  int done = op(p, OP_JF);
+  emit(p, OP_LOAD, 0, "#items");
+  emit(p, OP_UPDATE, 2, "#index");
+  op(p, OP_GET);
+  if (lexical)
+    scope(p);
+  if (kind >= 0)
+    bind_type(p, name, TY_ANY, kind == 2);
+  define_name(p, kind, name);
+  loop_body(p, next, false);
+  if (lexical)
+    leave(p); // break
+
+  patch(p, done);
+}
+static void for_loop(Parser *p) {
+  expect(p, "(");
+  scope(p);
+  int kind = declaration(p);
+  int before_init = p->functions;
+  Token save = p->t;
+  if (p->t.kind == ID) {
+    char *name = id(p);
+    bool values = eat(p, "of");
+    if (values || eat(p, "in")) {
+      for_each(p, kind, name, values);
+      leave(p);
+      return;
+    }
+    if (kind >= 0)
+      bindings(p, kind, name);
+    else
+      p->t = save;
+  } else if (kind >= 0)
+    error(p, "expected loop variable");
+  if (kind < 0 && !is(p, ";")) {
+    expr(p, 1);
+    op(p, OP_POP);
+  }
+  expect(p, ";");
+  // Initializer closures keep the original bindings, before the first test.
+  if (kind == 0 && before_init != p->functions)
+    op(p, OP_CLONE_SCOPE);
+  int before_loop = p->functions;
+  int start = p->code->count, done = -1;
+  if (!is(p, ";")) {
+    expr(p, 1);
+    done = op(p, OP_JF);
+  }
+  expect(p, ";");
+  int body_jump = op(p, OP_JUMP), step = p->code->count;
+  if (kind == 0)
+    op(p, OP_CLONE_SCOPE);
+  if (!is(p, ")")) {
+    expr(p, 1);
+    op(p, OP_POP);
+  }
+  expect(p, ")");
+  emit(p, OP_JUMP, start, NULL);
+  patch(p, body_jump);
+  loop_body(p, step, false);
+  if (kind == 0 && before_loop == p->functions)
+    p->code->ins[step].op = OP_NOP;
+  if (done >= 0)
+    patch(p, done);
+  leave(p);
+}
+static void statement(Parser *p) {
+  enter(p);
+  int kind = declaration(p);
+  if (kind >= 0) {
+    bindings(p, kind, id(p));
+    semi(p);
+  } else if (eat(p, ";")) {
+  } else if (is(p, "{")) {
+    scope(p);
+    body(p);
+    leave(p);
+  } else if (eat(p, "function")) {
+    char *name = id(p);
+    Signature sig = function(p, name, false, NULL);
+    bind_type(p, name, TY_ANY, false)->signature = sig;
+    if (p->scope)
+      define_name(p, 0, name);
+    else {
+      last(p)->i = 1;
+      define_name(p, 2, name);
+      p->hoist += 3;
+    }
+  } else if (eat(p, "if")) {
+    paren(p);
+    int no = op(p, OP_JF);
+    statement(p);
+    if (eat(p, "else")) {
+      int end = op(p, OP_JUMP);
+      patch(p, no);
+      statement(p);
+      patch(p, end);
+    } else
+      patch(p, no);
+  } else if (eat(p, "while")) {
+    int start = p->code->count;
+    paren(p);
+    int done = op(p, OP_JF);
+    loop_body(p, start, false);
+    patch(p, done);
+  } else if (eat(p, "do"))
+    loop_body(p, p->code->count, true);
+  else if (eat(p, "for"))
+    for_loop(p);
+  else if (is(p, "continue") || is(p, "break")) {
+    Loop *l = p->loop;
+    if (!l)
+      error(p, "outside loop");
+    int *head = is(p, "break") ? &l->breaks : &l->continues;
+    advance(p);
+    for (int i = l->tries; i < p->tries; i++)
+      op(p, OP_ENDTRY);
+    for (int i = p->scope; i != l->scope; i = p->code->ins[i - 1].i)
+      emit(p, OP_LEAVE, i, NULL);
+    *head = emit(p, OP_JUMP, *head, NULL);
+    semi(p);
+  } else if (eat(p, "return")) {
+    if (p->code->script)
+      error(p, "return outside function");
+    p->returned = true;
+    p->value = TY_UNDEFINED;
+    if (is(p, ";") || is(p, "}") || p->t.newline || p->t.kind == END)
+      op(p, OP_UNDEF);
+    else
+      expr(p, 1);
+    check_type(p, p->current.result, p->value);
+    op(p, OP_RETURN);
+    semi(p);
+  } else if (eat(p, "throw")) {
+    if (p->t.newline)
+      error(p, "newline after throw");
+    expr(p, 1);
+    op(p, OP_THROW);
+    semi(p);
+  } else if (eat(p, "try")) {
+    int handler = op(p, OP_TRY);
+    p->tries++;
+    scope(p);
+    body(p);
+    leave(p);
+    p->tries--;
+    op(p, OP_ENDTRY);
+    int end = op(p, OP_JUMP);
+    patch(p, handler);
+    expect(p, "catch");
+    scope(p);
+    if (eat(p, "(")) {
+      char *caught = id(p);
+      bind_type(p, caught, TY_ANY, false);
+      define_name(p, 0, caught);
+      expect(p, ")");
+    } else
+      op(p, OP_POP);
+    body(p);
+    leave(p);
+    patch(p, end);
+  } else {
+    expr(p, 1);
+    op(p, p->code->script ? OP_RESULT : OP_POP);
+    semi(p);
+  }
+  p->depth--;
+}
+static bool parse(Parser *p, const char *src, size_t len) {
+  if (setjmp(p->fail))
+    return false;
+  if (len > INT_MAX || memchr(src, 0, len))
+    error(p, "invalid source");
+  p->t.next = copy(p, src, len);
+  advance(p);
+  while (p->t.kind != END)
+    statement(p);
+  hoist_declarations(p);
+  return true;
+}
+Code *compile(Ctx *c, const char *src, size_t len, const char *file) {
+  Code *f = mem(c, NULL, sizeof(*f));
+  if (!f)
+    return NULL;
+  *f = (Code){.script = true, .owner = f};
+  Parser p = {.c = c,
+              .code = f,
+              .root = f,
+              .file = file ? file : "<script>",
+              .t.line = 1};
+  bool ok = parse(&p, src, len);
+  while (p.allocated) {
+    Symbol *s = p.allocated;
+    p.allocated = s->allocated;
+    mem(c, s, 0);
+  }
+  if (!ok) {
+    free_code(c, f);
+    return NULL;
+  }
+  return f;
+}

@@ -1,0 +1,384 @@
+#include "code.h"
+#include <stdio.h>
+#include <string.h>
+
+static V scope(Ctx *c, V outer) {
+  V v = object(c, JS_NULL);
+  if (v.tag == OBJ)
+    v.o->env = outer;
+  return v;
+}
+static V resolve(Ctx *c, V env, const char *name) {
+  for (V v = env; v.tag == OBJ; v = v.o->env)
+    if (own(v, name))
+      return v;
+  return lookup(c, c->global, name) ? c->global : JS_UNDEFINED;
+}
+static void append(Ctx *c, V a, V x) {
+  if (a.tag != OBJ)
+    return;
+  char key[32];
+  snprintf(key, sizeof key, "%zu", a.o->len);
+  put(c, a, key, x);
+}
+static V closure(Ctx *c, Code *code, V env, V self) {
+  V fn = object(c, c->function_proto);
+  if (fn.tag != OBJ)
+    return JS_EXCEPTION;
+  code->owner->refs++;
+  fn.o->code = code;
+  fn.o->env = env;
+  if (code->arrow)
+    fn.o->self = self;
+  else {
+    V proto = object(c, c->object_proto);
+    put(c, fn, "prototype", proto);
+    Prop *p = define(c, proto, "constructor");
+    if (p) {
+      p->value = fn;
+      p->hidden = true;
+    }
+  }
+  put(c, fn, "length", num(code->argc));
+  if (code->name)
+    put(c, fn, "name", str(c, code->name));
+  return fn;
+}
+V call(Ctx *c, V fn, V self, int argc, V *args) {
+  if (c->failed)
+    return JS_EXCEPTION;
+  if (fn.tag != OBJ || (!fn.o->native && !fn.o->code))
+    return JS_ThrowTypeError(c, "value is not a function");
+  if (c->depth >= 256 || c->depth >= c->rt->stack / 2048)
+    return fail(c, "RangeError", "stack overflow");
+  c->depth++;
+  V v;
+  if (fn.o->native) {
+    v = fn.o->native(c, self, argc, args);
+    if (fn.o->host)
+      JS_FreeValue(c, v);
+  } else {
+    Code *code = fn.o->code;
+    if (code->arrow)
+      self = fn.o->self;
+    else if (self.tag == UNDEF || self.tag == NIL)
+      self = c->global;
+    v = run(c, code, fn.o->env, self, fn, argc, args);
+  }
+  c->depth--;
+  return c->failed ? JS_EXCEPTION : v;
+}
+typedef struct {
+  int pc, sp;
+  V env;
+} Handler;
+
+V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
+  // A nested VM may have suspended native frames with borrowed references.
+  // Pin the previous generation until control returns to the caller.
+  Obj *boundary = c->depth > 1 ? c->objects : NULL;
+  size_t previous_threshold = c->threshold;
+  if (boundary && c->rt->used + 262144 > c->threshold)
+    c->threshold = c->rt->used + 262144;
+  V env = parent;
+  if (!code->script) {
+    env = scope(c, parent);
+    if (code->needs_name)
+      put(c, env, code->name, fn);
+    if (!code->arrow && code->needs_arguments) {
+      V arguments = array(c);
+      for (int i = 0; i < argc && !c->failed; i++)
+        append(c, arguments, args[i]);
+      put(c, env, "arguments", arguments);
+    }
+    for (int i = 0; i < code->argc; i++)
+      put(c, env, code->params[i], i < argc ? args[i] : JS_UNDEFINED);
+  }
+  V local = env, result = JS_UNDEFINED;
+  int pc = 0, sp = 0, hp = 0, cap = 32, hcap = 0;
+  Handler *handlers = NULL;
+  V *stack = mem(c, NULL, (size_t)cap * sizeof(V));
+  if (!stack)
+    goto done;
+#define PUSH(x)                                                                \
+  do {                                                                         \
+    V temp_ = (x);                                                             \
+    stack[sp++] = temp_;                                                       \
+  } while (0)
+#define POP() stack[--sp]
+#define TOP stack[sp - 1]
+  while (pc < code->count && tick(c)) {
+    if (c->rt->used > c->threshold &&
+        (code->ins[pc].op == OP_JUMP || code->ins[pc].op == OP_JT)) {
+      root(fn);
+      root(env);
+      root(self);
+      root(result);
+      collect(c, boundary, stack, sp);
+      JS_FreeValue(c, fn);
+      JS_FreeValue(c, env);
+      JS_FreeValue(c, self);
+      JS_FreeValue(c, result);
+    }
+    if (sp + 2 > cap) {
+      if (cap > 1 << 22) {
+        JS_ThrowInternalError(c, "stack overflow");
+        break;
+      }
+      cap *= 2;
+      V *s = mem(c, stack, (size_t)cap * sizeof(V));
+      if (!s)
+        break;
+      stack = s;
+    }
+    Ins in = code->ins[pc++];
+    int n = in.i;
+    V a, b, k, x;
+    switch (in.op) {
+    case OP_UNDEF:
+      PUSH(JS_UNDEFINED);
+      break;
+    case OP_NULL:
+      PUSH(JS_NULL);
+      break;
+    case OP_BOOL:
+      PUSH(boolean(n));
+      break;
+    case OP_NUM:
+      PUSH(num(in.n));
+      break;
+    case OP_STR:
+      if (!in.literal) {
+        V literal = string(c, in.s, (size_t)n);
+        if (literal.tag != STR)
+          break;
+        code->ins[pc - 1].literal = in.literal = root(literal).o;
+      }
+      PUSH(((V){.tag = STR, .o = in.literal}));
+      break;
+    case OP_REGEX:
+      PUSH(regex_new(c, in.s, in.s + strlen(in.s) + 1));
+      break;
+    case OP_FN:
+      PUSH(closure(c, in.fn, env, self));
+      break;
+    case OP_THIS:
+      PUSH(self);
+      break;
+    case OP_NOP:
+      break;
+    case OP_CLONE_SCOPE:
+      a = scope(c, env.o->env);
+      for (int i = 0; i < env.o->count && !c->failed; i++) {
+        Prop *binding = &env.o->props[i];
+        put(c, a, binding->key, binding->value);
+      }
+      env = a;
+      break;
+    case OP_ENTER:
+      env = scope(c, env);
+      break;
+    case OP_LEAVE:
+      env = env.o->env;
+      break;
+    case OP_SWAP:
+      a = POP();
+      b = POP();
+      PUSH(a);
+      PUSH(b);
+      break;
+    case OP_LOAD:
+      a = resolve(c, env, in.s);
+      if (a.tag == UNDEF && !n)
+        fail(c, "ReferenceError", "%s is not defined", in.s);
+      PUSH(a.tag == UNDEF ? JS_UNDEFINED : get(c, a, in.s));
+      break;
+    case OP_STORE:
+      a = resolve(c, env, in.s);
+      if (a.tag == UNDEF && !c->compat)
+        fail(c, "ReferenceError", "%s is not defined", in.s);
+      else
+        put(c, a.tag == UNDEF ? c->global : a, in.s, TOP);
+      break;
+    case OP_DEF: {
+      a = n >= 2 ? local : env;
+      if (n == 3 && own(a, in.s))
+        break;
+      Prop *p = define(c, a, in.s);
+      if (p) {
+        if (p->constant)
+          JS_ThrowTypeError(c, "constant '%s' redeclared", in.s);
+        else {
+          p->value = TOP;
+          p->constant = n == 1;
+        }
+      }
+      break;
+    }
+    case OP_OBJ:
+      PUSH(object(c, c->object_proto));
+      break;
+    case OP_ARRAY:
+      PUSH(array(c));
+      break;
+    case OP_GET:
+    case OP_METHOD:
+    case OP_DEL: {
+      char index[16];
+      k = POP();
+      const char *key;
+      if (k.tag == NUM && k.n >= 0 && k.n < UINT32_MAX &&
+          k.n == (uint32_t)k.n) {
+        unsigned i = (unsigned)k.n;
+        char *end = index + sizeof index;
+        *--end = 0;
+        do {
+          *--end = (char)('0' + i % 10);
+          i /= 10;
+        } while (i);
+        key = end;
+      } else {
+        k = property_key(c, k);
+        if (k.tag != STR)
+          break;
+        key = k.o->str;
+      }
+      a = POP();
+      if (in.op == OP_METHOD)
+        PUSH(a);
+      PUSH(in.op == OP_DEL ? boolean(del(c, a, key)) : get(c, a, key));
+      break;
+    }
+    case OP_SET:
+      x = POP();
+      k = property_key(c, POP());
+      a = POP();
+      if (k.tag == STR)
+        put(c, a, k.o->str, x);
+      PUSH(x);
+      break;
+    case OP_DUP:
+      PUSH(TOP);
+      break;
+    case OP_DUP2:
+      PUSH(stack[sp - 2]);
+      PUSH(stack[sp - 2]);
+      break;
+    case OP_POP:
+      --sp;
+      break;
+    case OP_RESULT:
+      result = POP();
+      break;
+    case OP_CALL:
+    case OP_NEW: {
+      sp -= n;
+      V *argv = stack + sp;
+      b = POP();
+      if (in.op == OP_NEW) {
+        if (b.tag == OBJ && b.o->code && b.o->code->arrow) {
+          JS_ThrowTypeError(c, "arrow function is not a constructor");
+          break;
+        }
+        V p = get(c, b, "prototype");
+        a = object(c, p.tag == OBJ ? p : c->object_proto);
+      } else
+        a = POP();
+      x = call(c, b, a, n, argv);
+      PUSH(in.op == OP_NEW && x.tag != OBJ ? a : x);
+      break;
+    }
+    case OP_BINARY:
+      b = POP();
+      a = POP();
+      PUSH(binary(c, in.s, a, b, in.line));
+      break;
+    case OP_UNARY:
+      TOP = unary(c, in.s, TOP, in.line);
+      break;
+    case OP_JUMP:
+      pc = n;
+      break;
+    case OP_JF:
+      if (!truth(POP()))
+        pc = n;
+      break;
+    case OP_JT:
+      if (truth(POP()))
+        pc = n;
+      break;
+    case OP_TRY:
+      if (hp == hcap) {
+        hcap = hcap ? hcap * 2 : 4;
+        Handler *h = mem(c, handlers, (size_t)hcap * sizeof *h);
+        if (!h)
+          goto done;
+        handlers = h;
+      }
+      handlers[hp++] = (Handler){n, sp, env};
+      break;
+    case OP_ENDTRY:
+      hp--;
+      break;
+    case OP_THROW:
+      c->error = POP();
+      c->fatal = JS_IsUncatchableError(c->error);
+      c->failed = true;
+      break;
+    case OP_RETURN:
+      result = POP();
+      goto done;
+    case OP_REQUIRE_ARRAY:
+      if (TOP.tag != OBJ || !TOP.o->array)
+        JS_ThrowTypeError(c, "for-of requires an array");
+      break;
+    case OP_KEYS:
+      a = POP();
+      b = array(c);
+      if (a.tag == OBJ)
+        for (int i = 0; i < a.o->count && !c->failed; i++) {
+          Prop *p = &a.o->props[i];
+          if (!p->hidden)
+            append(c, b, key_text(c, p->key));
+        }
+      PUSH(b);
+      break;
+    case OP_UPDATE: {
+      const char *key = in.s;
+      if (key)
+        a = resolve(c, env, key);
+      else {
+        k = property_key(c, POP());
+        a = POP();
+        if (k.tag != STR)
+          break;
+        key = k.o->str;
+      }
+      b = unary(c, "+", get(c, a, key), in.line);
+      if (b.tag != NUM)
+        break;
+      x = num(b.n + (n > 0 ? 1 : -1));
+      put(c, a, key, x);
+      PUSH(n == 2 || n == -2 ? b : x);
+      break;
+    }
+    }
+    if (c->failed) {
+      if (!hp || c->fatal)
+        break;
+      Handler h = handlers[--hp];
+      env = h.env;
+      pc = h.pc;
+      sp = h.sp;
+      PUSH(c->error);
+      c->error = JS_UNDEFINED;
+      c->failed = false;
+    }
+  }
+done:
+  if (boundary)
+    c->threshold = previous_threshold;
+  mem(c, stack, 0);
+  mem(c, handlers, 0);
+  return c->failed ? JS_EXCEPTION : result;
+}
