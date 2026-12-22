@@ -322,6 +322,7 @@ enum {
   RX_SET,
   RX_START,
   RX_END,
+  RX_BOUNDARY, // arg is whether a word boundary is wanted
   RX_SAVE,
   RX_FORK,
   RX_JUMP,
@@ -351,6 +352,7 @@ static int emit(Regex *r, int op, int arg) {
   return pc;
 }
 static bool member(Inst *i, int x) { return i->bits[x / 8] & (1 << (x % 8)); }
+static bool word(int x) { return isalnum(x) || x == '_'; }
 static void include_char(Inst *i, unsigned char x) {
   i->bits[x / 8] |= 1 << (x % 8);
 }
@@ -374,15 +376,16 @@ static int symbol(Reader *p, Inst *i) {
     for (int j = 0; j < 256; j++) {
       bool yes = tolower(x) == 's'   ? !!isspace(j)
                  : tolower(x) == 'd' ? !!isdigit(j)
-                                     : isalnum(j) || j == '_';
+                                     : word(j);
       if (yes != !!isupper(x))
         include_char(i, j);
     }
     return 256;
   }
-  const char *esc = "nrtfv";
+  // Outside a class, expression() has already taken \b as a boundary.
+  const char *esc = "nrtfvb";
   const char *q = strchr(esc, x);
-  return q ? "\n\r\t\f\v"[q - esc] : x;
+  return q ? "\n\r\t\f\v\b"[q - esc] : x;
 }
 static bool charset(Regex *r, Inst *i) {
   Reader *p = &r->pattern;
@@ -430,6 +433,12 @@ static bool expression(Regex *r, int depth) {
     }
     if (take(p, '$')) {
       emit(r, RX_END, 0);
+      continue;
+    }
+    if (peek(p) == '\\' && p->end - p->p > 1 &&
+        (p->p[1] == 'b' || p->p[1] == 'B')) {
+      emit(r, RX_BOUNDARY, p->p[1] == 'b');
+      p->p += 2;
       continue;
     }
     int before = emit(r, RX_PASS, 0);
@@ -519,6 +528,11 @@ bad:
   return false;
 }
 static bool newline(char x) { return x == '\r' || x == '\n'; }
+static bool boundary(Regex *r, size_t pos) {
+  bool before = pos && word((unsigned char)r->text[pos - 1]);
+  bool after = pos < r->len && word((unsigned char)r->text[pos]);
+  return before != after;
+}
 static bool advance(Regex *r) {
   if (++r->steps == 10000000) {
     JS_ThrowInternalError(r->c, "RegExp backtracking limit");
@@ -545,6 +559,10 @@ static bool match(Regex *r, int pc, size_t pos, int depth) {
       break;
     case RX_END:
       if (pos != r->len && !(r->multi && newline(r->text[pos])))
+        return false;
+      break;
+    case RX_BOUNDARY:
+      if (boundary(r, pos) != i->arg)
         return false;
       break;
     case RX_JUMP:

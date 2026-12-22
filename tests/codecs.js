@@ -15,3 +15,8 @@ if (!/^(abc|foo)\d+$/i.test("FOO23") || /a+b/.test("aaac")) throw "test";
 var word = new RegExp("\\w+", "g");
 if (word.exec("a bb")[0] !== "a" || word.exec("a bb").index !== 2 || word.test("a bb")) throw "global";
 if (!(JSON.parse('"a\\u0000b"') < JSON.parse('"a\\u0000c"'))) throw "embedded NUL";
+if (!/\bx/.test("x") || !/\bfoo\b/.test("a foo.") || /\bfoo\b/.test("afoo foo_ 1foo")) throw "word boundary";
+if (/\b/.test("") || /\b/.test(" -") || /\bx/.exec("ax x").index !== 3) throw "boundary position";
+if (!/a\Bb/.test("ab") || /\Bx/.test("x") || !/\B/.test("")) throw "non-boundary";
+if (!/[\b]/.test("\b") || /[\b]/.test("b")) throw "backspace class";
+if ("ab, c".split(/\b/).join("|") !== "ab|, |c" || !/^(\bfoo|bar)\b$/i.test("FOO")) throw "boundary split";
