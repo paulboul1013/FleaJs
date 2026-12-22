@@ -33,7 +33,7 @@ struct JSContext {
   Obj *objects;
   Code *codes;
   unsigned depth, ticks;
-  size_t threshold;
+  size_t threshold, entry; // collect above these in a run, at host entry
   V oom;
 };
 static inline V num(double n) { return (V){.tag = NUM, .n = n}; }

@@ -43,7 +43,12 @@ JSRuntime *JS_NewRuntime(void) {
   return r;
 }
 void JS_FreeRuntime(JSRuntime *r) { free(r); }
-void JS_SetMemoryLimit(JSRuntime *r, size_t n) { r->limit = n ? n : SIZE_MAX; }
+void JS_SetMemoryLimit(JSRuntime *r, size_t n) {
+  r->limit = n ? n : SIZE_MAX;
+  // The entry threshold was paced for the old limit.
+  if (r->ctx)
+    r->ctx->entry = 0;
+}
 void JS_SetMaxStackSize(JSRuntime *r, size_t n) { r->stack = n; }
 void JS_UpdateStackTop(JSRuntime *r) { (void)r; }
 void JS_SetInterruptHandler(JSRuntime *r, int (*fn)(JSRuntime *, void *),
@@ -116,6 +121,13 @@ void flea_gc(Ctx *c) {
   if (c->depth)
     return;
   collect(c, NULL, NULL, 0);
+  // Only here is everything left alive known to outlive the call. Garbage kept
+  // for the next entry is pinned by nested runs, so keep it to a sliver of the
+  // room below the memory limit.
+  JSRuntime *rt = c->rt;
+  size_t room = rt->limit > rt->used ? (rt->limit - rt->used) / 16 : 0;
+  size_t margin = c->threshold - rt->used;
+  c->entry = rt->used + (margin < room ? margin : room);
 }
 void collect(Ctx *c, Obj *boundary, V *stack, int sp) {
   Obj *work = NULL;
@@ -305,13 +317,13 @@ int JS_SetPropertyUint32(Ctx *c, V v, uint32_t i, V x) {
   return JS_SetPropertyStr(c, v, buf, x);
 }
 V JS_Call(Ctx *c, V fn, V self, int argc, V *args) {
-  if (c->rt->used > c->threshold || c->rt->used > 8388608)
+  if (c->rt->used > c->entry)
     flea_gc(c);
   return root(call(c, fn, self, argc, args));
 }
 V JS_Eval(Ctx *c, const char *s, size_t len, const char *name, int flags) {
   (void)flags;
-  if (c->rt->used > c->threshold || c->rt->used > 8388608)
+  if (c->rt->used > c->entry)
     flea_gc(c);
   Code *code = compile(c, s, len, name);
   if (!code)

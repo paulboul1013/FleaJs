@@ -95,6 +95,42 @@ int main(void) {
   v = JS_Call(c, fn, JS_UNDEFINED, 0, NULL);
   CHECK(JS_IsNumber(v) && v.n == 42);
   JS_FreeValue(c, fn);
+  // A large live heap must not turn every host call into a full collection.
+  JS_FreeValue(c, eval(c, "var big = [];"
+                          "for (var i=0; i<30000; i++) big[i] = {v: i};"));
+  JSValue idle = eval(c, "(function(){})");
+  JSValue churn = eval(c, "(function(){ var o = {a: [1,2,3]}; return 1; })");
+  flea_gc(c);
+  JS_ComputeMemoryUsage(rt, &start);
+  CHECK(start.malloc_size > 8 * 1024 * 1024);
+  JS_FreeValue(c, JS_Call(c, churn, JS_UNDEFINED, 0, NULL));
+  JS_ComputeMemoryUsage(rt, &end);
+  CHECK(end.malloc_size > start.malloc_size);
+  JS_FreeValue(c, JS_Call(c, idle, JS_UNDEFINED, 0, NULL));
+  JSMemoryUsage after;
+  JS_ComputeMemoryUsage(rt, &after);
+  CHECK(after.malloc_size >= end.malloc_size);
+  // Garbage must still be reclaimed before it exhausts a tight limit.
+  JS_SetMemoryLimit(rt, (size_t)start.malloc_size + 1024 * 1024);
+  for (int i = 0; i < 2000; i++)
+    CHECK(!JS_IsException(JS_Call(c, churn, JS_UNDEFINED, 0, NULL)));
+  // Temporaries live during a collection inside one call must not count as live
+  // heap for the next, whose nested runs cannot reclaim them.
+  JSValue fill = eval(c, "(function(n){ var t = [];"
+                         "for (var i=0; i<n; i++) t[i] = {v: i}; })");
+  JSValue nest = eval(c, "(function(f, n){ [n].forEach(f); })");
+  JS_SetMemoryLimit(rt, (size_t)start.malloc_size * 5 / 2);
+  for (int n = 20000; n <= 30000; n += 5000) {
+    JSValue size = JS_NewInt32(c, n), args[] = {fill, JS_NewInt32(c, 30000)};
+    CHECK(!JS_IsException(JS_Call(c, fill, JS_UNDEFINED, 1, &size)));
+    CHECK(!JS_IsException(JS_Call(c, nest, JS_UNDEFINED, 2, args)));
+  }
+  JS_FreeValue(c, fill);
+  JS_FreeValue(c, nest);
+  JS_SetMemoryLimit(rt, 0);
+  JS_FreeValue(c, idle);
+  JS_FreeValue(c, churn);
+  JS_FreeValue(c, eval(c, "big = null;"));
   int calls = 0;
   JS_SetInterruptHandler(rt, cancel, &calls);
   CHECK(JS_IsException(eval(c, "try {while(true){}}catch(e){42}")));
