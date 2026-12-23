@@ -47,7 +47,7 @@ static int relative(double x, int len) {
     x += len;
   return x < 0 ? 0 : x > len ? len : (int)x;
 }
-static bool callable(V v) { return v.tag == OBJ && (v.o->native || v.o->code); }
+bool callable(V v) { return v.tag == OBJ && (v.o->native || v.o->code); }
 
 FN(obj_new) {
   UNUSED();
@@ -264,6 +264,7 @@ FN(join) {
 static V box(V self, V proto, V v) {
   if (self.tag == OBJ && equal(self.o->proto, proto)) {
     self.o->self = v;
+    self.o->kind = BOX_OBJECT;
     return self;
   }
   return v;

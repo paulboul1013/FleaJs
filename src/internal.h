@@ -19,7 +19,7 @@ typedef struct Prop {
   bool hidden, constant;
 } Prop;
 typedef struct Code Code;
-enum { PLAIN_OBJECT, REGEX_OBJECT };
+enum { PLAIN_OBJECT, BOX_OBJECT, REGEX_OBJECT };
 struct Obj {
   Obj *next;
   bool marked, array, uncatchable, host, interned;
@@ -112,6 +112,7 @@ Prop *define_key(Ctx *, V, Key);
 Prop *lookup(Ctx *, V, Key);
 Key *own_keys(Ctx *, V, size_t *count); // enumerable; free with mem
 V own_names(Ctx *, V);                  // the same, as an array of strings
+bool callable(V);
 V call(Ctx *, V fn, V self, int argc, V *args);
 V native(Ctx *, Native, const char *);
 V tostring(Ctx *, V);

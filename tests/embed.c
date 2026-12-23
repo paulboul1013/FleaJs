@@ -168,6 +168,29 @@ int main(void) {
   JS_FreeCString(c, message);
   JS_FreeValue(c, json);
   JS_FreeValue(c, v);
+  // So may toJSON and the replacer, which the host can also pass.
+  v = eval(c, "(function(){ var o = {list: [1, {toJSON: function(key){"
+              "  " CHURN " return ['json' + key]; }}], drop: 1};"
+              "return [o, function(key, value){ " CHURN
+              "  return key === 'drop' ? undefined"
+              "    : typeof value === 'number' ? [value + 1] : value; }]; })()");
+  JSValue subject = JS_GetPropertyStr(c, v, "0"),
+          replacer = JS_GetPropertyStr(c, v, "1");
+  JS_FreeValue(c, v);
+  json = JS_JSONStringify(c, subject, replacer, JS_NewInt32(c, 1));
+  message = JS_ToCString(c, json);
+  CHECK(!message && JS_IsException(json));
+  JS_FreeValue(c, JS_GetException(c)); // numbers turn into lists without end
+  replacer = JS_NewArray(c);
+  CHECK(JS_SetPropertyUint32(c, replacer, 0, JS_NewString(c, "list")) >= 0);
+  json = JS_JSONStringify(c, subject, replacer, JS_NewInt32(c, 1));
+  message = JS_ToCString(c, json);
+  CHECK(message && !strcmp(message, "{\n \"list\": [\n  1,\n  [\n"
+                                    "   \"json1\"\n  ]\n ]\n}"));
+  JS_FreeCString(c, message);
+  JS_FreeValue(c, json);
+  JS_FreeValue(c, subject);
+  JS_FreeValue(c, replacer);
   // A large live heap must not turn every host call into a full collection.
   JS_FreeValue(c, eval(c, "var big = [];"
                           "for (var i=0; i<30000; i++) big[i] = {v: i};"));

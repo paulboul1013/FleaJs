@@ -63,3 +63,29 @@ all("properties", [
   slash.source === "\\/[/]\\n" && slash.test("//\n"), new RegExp("").source === "(?:)", copy instanceof RegExp,
   Object.keys(copy).length === 0, copy.exec === slash.exec, Object.keys(/a/.exec("a")).join() === "0,index,input,groups"
 ]);
+var tree = {a: 1, b: [1, {c: 2}], e: {}, f: []}, gave = [];
+function record(key, value) { gave.push(typeof key + key + ":" + (this === tree ? "tree" : typeof this)); return value; }
+all("indent", [
+  JSON.stringify(tree, null, 2) === '{\n  "a": 1,\n  "b": [\n    1,\n    {\n      "c": 2\n    }\n  ],\n  "e": {},\n  "f": []\n}',
+  JSON.stringify([1], null, "--") === "[\n--1\n]", JSON.stringify([1], null, 99) === "[\n          1\n]",
+  JSON.stringify([1], null, "中中中中中中中中中中中") === "[\n中中中中中中中中中中1\n]", JSON.stringify([1], null, 0) === "[1]",
+  JSON.stringify([1], null, new Number(1)) === "[\n 1\n]"
+]);
+all("replacer", [
+  JSON.stringify(tree, ["c", "b", "b"]) === '{"b":[1,{"c":2}]}', JSON.stringify({1: 1, a: 2}, [1]) === '{"1":1}',
+  JSON.stringify(tree, function (key, value) { return key === "b" ? undefined : typeof value === "number" ? value + 1 : value; }) === '{"a":2,"e":{},"f":[]}',
+  JSON.stringify(1, function () { return [undefined, function () {}].length ? undefined : 1; }) === undefined,
+  JSON.stringify({b: tree.b}, record) === '{"b":[1,{"c":2}]}',
+  gave.join() === "string:object,stringb:object,string0:object,string1:object,stringc:object"
+]);
+all("values", [
+  JSON.stringify({a: {toJSON: function (key) { return key + this.x; }, x: "y"}}) === '{"a":"ay"}',
+  JSON.stringify([new Number(3), new String("s"), new Boolean(false)]) === '[3,"s",false]',
+  JSON.stringify("a\ud800\udc00\ud800") === '"a\ud800\udc00\\ud800"', JSON.parse('"\\ud83d\\ude00"') === "😀",
+  JSON.parse('"\\ud800x"') === "\ud800x", JSON.stringify("\0\x1f\x7f") === '"\\u0000\\u001f\x7f"'
+]);
+all("reviver", [
+  JSON.stringify(JSON.parse('{"a":[1,2,{"b":3}],"c":4}', function (key, value) { return key === "c" ? undefined : typeof value === "number" ? value * 2 : value; })) === '{"a":[2,4,{"b":6}]}',
+  JSON.parse('[1,2]', function (key, value) { return key === "" ? value.length + this[""].length : value; }) === 4,
+  JSON.parse('{"a":1}', 5).a === 1, !(1 in JSON.parse('[1,2]', function (key, value) { return key === "1" ? undefined : value; }))
+]);

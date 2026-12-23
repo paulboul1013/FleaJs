@@ -27,8 +27,7 @@ static void append(Buf *b, const char *s, size_t n) {
     b->p = p;
     b->cap = cap;
   }
-  memcpy(b->p + b->len, s, n);
-  b->len += n;
+  b->len = append_text(b->p, b->len, s, n);
   b->p[b->len] = 0;
 }
 static void byte(Buf *b, char x) { append(b, &x, 1); }
@@ -68,45 +67,24 @@ static int hex4(Reader *r) {
   }
   return n;
 }
-static void utf8(Buf *b, int x) {
-  if (x < 128) {
-    byte(b, (char)x);
-    return;
-  }
-  if (x >= 65536) {
-    byte(b, 240 | (x >> 18));
-    byte(b, 128 | ((x >> 12) & 63));
-  } else if (x >= 2048)
-    byte(b, 224 | (x >> 12));
-  if (x >= 2048)
-    byte(b, 128 | ((x >> 6) & 63));
-  else
-    byte(b, 192 | (x >> 6));
-  byte(b, 128 | (x & 63));
-}
 static V read_string(Reader *r) {
   Buf b = {.c = r->c};
   while (!r->c->failed && peek(r) >= 32) {
     if (take(r, '"'))
       return finish(&b);
     if (!take(r, '\\')) {
-      byte(&b, *r->p++);
+      const char *start = r->p;
+      while (peek(r) >= 32 && peek(r) != '"' && peek(r) != '\\')
+        r->p++;
+      append(&b, start, (size_t)(r->p - start));
       continue;
     }
     if (take(r, 'u')) {
       int x = hex4(r);
       if (x < 0)
         break;
-      if (x >= 0xd800 && x <= 0xdbff) {
-        if (!take(r, '\\') || !take(r, 'u'))
-          break;
-        int y = hex4(r);
-        if (y < 0xdc00 || y > 0xdfff)
-          break;
-        x = 65536 + (x - 0xd800) * 1024 + y - 0xdc00;
-      } else if (x >= 0xdc00 && x <= 0xdfff)
-        break;
-      utf8(&b, x);
+      char text[4];
+      append(&b, text, append_char(text, 0, x));
     } else {
       const char *esc = "\"\\/bfnrt";
       const char *q = peek(r) > 0 ? strchr(esc, peek(r)) : NULL;
@@ -206,113 +184,206 @@ V JS_ParseJSON(Ctx *c, const char *p, size_t len, const char *name) {
   (void)name;
   return root(parse(c, p, len));
 }
+// Pass every property to the reviver, the innermost first.
+static V revive(Ctx *c, V reviver, V holder, Key key, int depth) {
+  V v = get_key(c, holder, key);
+  if (depth > JSON_DEPTH + 1)
+    return JS_ThrowTypeError(c, "too deeply nested");
+  if (v.tag == OBJ && !callable(v)) {
+    bool list = v.o->array;
+    size_t count = v.o->len;
+    Key *keys = list ? NULL : own_keys(c, v, &count);
+    for (size_t i = 0; i < count && !c->failed && tick(c); i++) {
+      Key k = list ? index_key(c, i) : keys[i];
+      V item = revive(c, reviver, v, k, depth + 1);
+      if (item.tag == UNDEF)
+        del(c, v, k);
+      else {
+        Prop *p = define_key(c, v, k);
+        if (p)
+          p->value = item;
+      }
+    }
+    mem(c, keys, 0);
+  }
+  V args[] = {key_string(c, key), v};
+  return call(c, reviver, holder, 2, args);
+}
 static V js_parse(Ctx *c, V self, int n, V *a) {
   (void)self;
   V s = tostring(c, n ? a[0] : JS_UNDEFINED);
-  return s.tag == STR ? parse(c, s.o->str, s.o->len) : JS_EXCEPTION;
+  V v = s.tag == STR ? parse(c, s.o->str, s.o->len) : JS_EXCEPTION;
+  if (c->failed || n < 2 || !callable(a[1]))
+    return v;
+  V holder = object(c, c->object_proto);
+  put(c, holder, "", v);
+  return c->failed ? JS_EXCEPTION : revive(c, a[1], holder, make_key(c, ""), 0);
 }
-static void quote(Buf *b, const char *s, size_t n) {
+static void quote(Buf *b, V text) {
+  const char *s = text.o->str, *end = s + text.o->len, *plain = s;
   byte(b, '"');
-  for (size_t i = 0; i < n; i++) {
-    unsigned char x = s[i];
-    const char *esc = "\"\\\b\f\n\r\t";
-    const char *p = x ? strchr(esc, x) : NULL;
-    if (p) {
-      byte(b, '\\');
-      byte(b, "\"\\bfnrt"[p - esc]);
-    } else if (x < 32) {
-      char tmp[7];
-      snprintf(tmp, sizeof tmp, "\\u%04x", x);
-      append(b, tmp, 6);
-    } else
-      byte(b, x);
+  for (; s < end; s++) {
+    unsigned char x = (unsigned char)*s;
+    // Half of a character cannot be written as text.
+    bool half = x == 0xed && end - s > 2 && (unsigned char)s[1] >= 0xa0;
+    if (x >= 32 && x != '"' && x != '\\' && !half)
+      continue;
+    append(b, plain, (size_t)(s - plain));
+    const char *esc = "\"\\\b\f\n\r\t", *p = x ? strchr(esc, x) : NULL;
+    char tmp[8] = {'\\', p ? "\"\\bfnrt"[p - esc] : 0};
+    if (!p)
+      snprintf(tmp, sizeof tmp, "\\u%04x",
+               half ? 0xd000u | (s[1] & 63u) << 6 | (s[2] & 63u) : x);
+    append(b, tmp, strlen(tmp));
+    s += half ? 2 : 0;
+    plain = s + 1;
   }
+  append(b, plain, (size_t)(end - plain));
   byte(b, '"');
 }
-static bool omit(V v) {
-  return v.tag == UNDEF || (v.tag == OBJ && (v.o->native || v.o->code));
+static bool omit(V v) { return v.tag == UNDEF || callable(v); }
+static V unbox(V v) {
+  return v.tag == OBJ && v.o->kind == BOX_OBJECT ? v.o->self : v;
 }
-static void encode(Buf *b, V v, Obj **path, int depth) {
+typedef struct {
+  Buf out;
+  V replacer; // a function, or undefined
+  Key *only;  // the keys to write, if they were listed
+  size_t only_count;
+  V gap; // what each level is indented by
+  Obj *path[JSON_DEPTH];
+} Writer;
+static void indent(Writer *w, int depth) {
+  if (!w->gap.o->len)
+    return;
+  byte(&w->out, '\n');
+  while (depth--)
+    append(&w->out, w->gap.o->str, w->gap.o->len);
+}
+// What to write for a property, after the hooks a script may have added.
+static V replaced(Writer *w, V holder, Key key, V v) {
+  Ctx *c = w->out.c;
+  V hook = v.tag == OBJ ? get(c, v, "toJSON") : JS_UNDEFINED;
+  if (callable(hook)) {
+    V name = key_string(c, key);
+    v = call(c, hook, v, 1, &name);
+  }
+  if (w->replacer.tag != UNDEF) {
+    V args[] = {key_string(c, key), v};
+    v = call(c, w->replacer, holder, 2, args);
+  }
+  V plain = unbox(v);
+  return plain.tag == NUM   ? num(tonumber(c, v))
+         : plain.tag == STR ? tostring(c, v)
+                            : plain;
+}
+static void encode(Writer *w, V v, int depth) {
+  Buf *b = &w->out;
   Ctx *c = b->c;
   if (c->failed || !tick(c))
     return;
   if (v.tag == STR) {
-    quote(b, v.o->str, v.o->len);
+    quote(b, v);
     return;
   }
-  if (v.tag == OBJ && !omit(v)) {
-    for (int i = 0; i < depth; i++)
-      if (path[i] == v.o) {
-        JS_ThrowTypeError(c, "circular JSON");
-        return;
-      }
-    if (depth >= JSON_DEPTH) {
-      JS_ThrowTypeError(c, "too deeply nested");
-      return;
-    }
-    path[depth] = v.o;
-    bool list = v.o->array;
-    byte(b, list ? '[' : '{');
-    size_t count = v.o->len;
-    // A getter may add or delete keys, so walk a copy.
-    Key *keys = list ? NULL : own_keys(c, v, &count);
-    bool comma = false;
-    for (size_t i = 0; i < count && !c->failed; i++) {
-      Key key = list ? index_key(c, i) : keys[i];
-      size_t mark = b->len;
-      if (comma)
-        byte(b, ',');
-      if (!list) {
-        if (is_index(key)) {
-          char buf[KEY_CHARS];
-          const char *digits = key_chars(key, buf);
-          quote(b, digits, strlen(digits));
-        } else {
-          V text = key_string(c, key);
-          if (text.tag != STR)
-            break;
-          quote(b, text.o->str, text.o->len);
-        }
-        byte(b, ':');
-      }
-      V child = get_key(c, v, key);
-      if (!list && omit(child)) {
-        b->len = mark;
-        continue;
-      }
-      comma = true;
-      encode(b, child, path, depth + 1);
-    }
-    mem(c, keys, 0);
-    byte(b, list ? ']' : '}');
-    return;
-  }
-  if (v.tag == BOOL || (v.tag == NUM && isfinite(v.n))) {
-    V s = tostring(c, v);
+  if (v.tag != OBJ || omit(v)) {
+    bool plain = v.tag == BOOL || (v.tag == NUM && isfinite(v.n));
+    V s = plain ? tostring(c, v) : str(c, "null");
     if (s.tag == STR)
       append(b, s.o->str, s.o->len);
-  } else
-    append(b, "null", 4);
+    return;
+  }
+  for (int i = 0; i < depth; i++)
+    if (w->path[i] == v.o) {
+      JS_ThrowTypeError(c, "circular JSON");
+      return;
+    }
+  if (depth >= JSON_DEPTH) {
+    JS_ThrowTypeError(c, "too deeply nested");
+    return;
+  }
+  w->path[depth] = v.o;
+  bool list = v.o->array, comma = false;
+  byte(b, list ? '[' : '{');
+  size_t count = list ? v.o->len : w->only_count;
+  // A getter may add or delete keys, so walk a copy.
+  Key *copy = list || w->only ? NULL : own_keys(c, v, &count),
+      *keys = w->only ? w->only : copy;
+  for (size_t i = 0; i < count && !c->failed; i++) {
+    Key key = list ? index_key(c, i) : keys[i];
+    V child = replaced(w, v, key, get_key(c, v, key));
+    if (!list && omit(child))
+      continue;
+    if (comma)
+      byte(b, ',');
+    comma = true;
+    indent(w, depth + 1);
+    V name = list ? JS_UNDEFINED : key_string(c, key);
+    if (name.tag == STR) {
+      quote(b, name);
+      append(b, ": ", w->gap.o->len ? 2 : 1);
+    }
+    encode(w, child, depth + 1);
+  }
+  mem(c, copy, 0);
+  if (comma)
+    indent(w, depth);
+  byte(b, list ? ']' : '}');
 }
-static V stringify(Ctx *c, V v) {
-  if (omit(v))
-    return JS_UNDEFINED;
-  Buf b = {.c = c};
-  Obj *path[JSON_DEPTH];
-  encode(&b, v, path, 0);
-  return finish(&b);
+static void list_keys(Writer *w, V list) {
+  Ctx *c = w->out.c;
+  w->only = mem(c, NULL, (list.o->len + 1) * sizeof *w->only);
+  for (size_t i = 0; w->only && i < list.o->len && !c->failed; i++) {
+    V item = get_key(c, list, index_key(c, i));
+    if (unbox(item).tag != STR && unbox(item).tag != NUM)
+      continue;
+    Key key = value_key(c, tostring(c, item));
+    size_t j = 0;
+    while (j < w->only_count && w->only[j].bits != key.bits)
+      j++;
+    w->only[j] = key;
+    w->only_count += j == w->only_count;
+  }
+}
+static V stringify(Ctx *c, V v, V replacer, V space) {
+  Writer w = {.out.c = c};
+  if (callable(replacer))
+    w.replacer = replacer;
+  else if (replacer.tag == OBJ && replacer.o->array)
+    list_keys(&w, replacer);
+  V width = unbox(space);
+  if (width.tag == NUM) {
+    double n = tonumber(c, space);
+    w.gap = string(c, "          ", n >= 10 ? 10 : n >= 1 ? (size_t)n : 0);
+  } else if (width.tag == STR) {
+    w.gap = tostring(c, space);
+    if (w.gap.tag == STR && unit_length(w.gap) > 10) {
+      Units u = units(w.gap);
+      w.gap = take_units(c, &u, 10);
+    }
+  } else
+    w.gap = str(c, "");
+  // The hooks see the value as a property of an object of its own.
+  V holder = object(c, c->object_proto);
+  put(c, holder, "", v);
+  v = c->failed ? JS_EXCEPTION : replaced(&w, holder, make_key(c, ""), v);
+  bool written = !c->failed && !omit(v);
+  if (written)
+    encode(&w, v, 0);
+  mem(c, w.only, 0);
+  V result = finish(&w.out);
+  return written || c->failed ? result : JS_UNDEFINED;
 }
 V JS_JSONStringify(Ctx *c, V v, V replacer, V space) {
-  (void)replacer;
-  (void)space;
-  c->depth++; // getters must not collect what this call still uses
-  v = stringify(c, v);
+  c->depth++; // hooks must not collect what this call still uses
+  v = stringify(c, v, replacer, space);
   c->depth--;
   return root(v);
 }
 static V js_stringify(Ctx *c, V self, int n, V *a) {
   (void)self;
-  return stringify(c, n ? a[0] : JS_UNDEFINED);
+  return stringify(c, n ? a[0] : JS_UNDEFINED, n > 1 ? a[1] : JS_UNDEFINED,
+                   n > 2 ? a[2] : JS_UNDEFINED);
 }
 // Patterns and subjects are matched by UTF-16 unit. ASCII is used in place.
 typedef struct {
