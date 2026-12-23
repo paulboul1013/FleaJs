@@ -665,6 +665,8 @@ static void hoist_declarations(Parser *p, int prologue) {
   // Resolve those exits once we know which blocks need an environment.
   for (int pc = 0; pc < f->count; pc++) {
     Ins *i = &f->ins[pc];
+    if (i->op > OP_LEAVE)
+      continue;
     if (i->op == OP_LEAVE && i->i && f->ins[i->i - 1].op == OP_NOP)
       i->op = OP_NOP;
     // The block no longer needs to know its parent. Count its triples there.
@@ -799,8 +801,8 @@ static Signature function(Parser *p, const char *start, Obj *name, bool arrow,
   f->arity = sig.required;
   // A function among the parameters must not see what the body declares.
   f->split = closures != p->functions;
-  if (f->split)
-    op(p, OP_BODY);
+  if (f->count)
+    emit(p, OP_BODY, f->split, NULL);
   int prologue = f->count;
   sig.typed |= !single && is(p, ":");
   sig.result = single ? TY_ANY : annotation(p, true);
@@ -823,9 +825,13 @@ static Signature function(Parser *p, const char *start, Obj *name, bool arrow,
   p->current = parent;
   f->source = start;
   f->length = (int)(p->t.previous - start);
-  f->names = unset_names(p, p->symbols, true, !f->split);
-  if (f->split)
-    f->ins[prologue - 1].names = unset_names(p, p->symbols, false, true);
+  f->names = unset_names(p, p->symbols, true, !prologue);
+  if (prologue) {
+    Obj **names = unset_names(p, p->symbols, false, true);
+    f->ins[prologue - 1].names = names;
+    if (!names && !f->split)
+      f->ins[prologue - 1].op = OP_NOP;
+  }
   hoist_declarations(p, prologue);
   if (f->arrow && f->needs_arguments)
     outer->needs_arguments = true;
@@ -1887,12 +1893,27 @@ static void switch_statement(Parser *p) {
 }
 static void catch_clause(Parser *p) {
   scope(p);
+  int caught = p->scope;
   if (eat(p, "(")) {
-    element(p, p->t.kind == ID ? CAUGHT : LET, NULL, 0, true, NULL);
+    bool simple = p->t.kind == ID;
+    element(p, simple ? CAUGHT : LET, NULL, 0, true, NULL);
     expect(p, ")");
+    if (!simple) {
+      // A pattern must not see what the block declares, which still may not
+      // repeat its names. So they move to the scope of the block from here on.
+      p->code->ins[caught - 1].names = unset_names(p, p->symbols, true, true);
+      scope(p);
+      for (Symbol *s = p->symbols;
+           s && s->owner == p->code && s->scope == caught; s = s->prev) {
+        s->scope = p->scope;
+        s->unset = false;
+      }
+    }
   } else
     op(p, OP_POP);
   body(p);
+  if (p->scope != caught)
+    leave(p);
   leave(p);
 }
 static void block(Parser *p) {
@@ -1987,6 +2008,26 @@ static void try_statement(Parser *p) {
   expect(p, "finally");
   finally_block(p, &f);
 }
+static void function_statement(Parser *p, const char *start, bool hoisted) {
+  Obj *name = id(p);
+  Signature sig = function(p, start, name, false, NULL);
+  int kind = p->scope ? BLOCK_FUNCTION : VAR;
+  bind_type(p, name, TY_ANY, kind)->signature = sig;
+  if (hoisted) {
+    last(p)->i = p->scope + 1;
+    p->hoist += 3;
+    p->inner += p->scope ? 3 : 0;
+  }
+  define_name(p, kind, name);
+}
+// A function that is all of a branch exists in its block once that has run.
+static void branch(Parser *p) {
+  const char *start = p->t.start;
+  if (p->scope && eat(p, "function"))
+    function_statement(p, start, false);
+  else
+    statement(p);
+}
 static void statement(Parser *p) {
   enter(p);
   const char *start = p->t.start;
@@ -1997,23 +2038,16 @@ static void statement(Parser *p) {
   } else if (eat(p, ";")) {
   } else if (is(p, "{"))
     block(p);
-  else if (eat(p, "function")) {
-    Obj *name = id(p);
-    Signature sig = function(p, start, name, false, NULL);
-    int kind = p->scope ? BLOCK_FUNCTION : VAR;
-    bind_type(p, name, TY_ANY, kind)->signature = sig;
-    last(p)->i = p->scope + 1;
-    define_name(p, kind, name);
-    p->hoist += 3;
-    p->inner += kind == VAR ? 0 : 3;
-  } else if (eat(p, "if")) {
+  else if (eat(p, "function"))
+    function_statement(p, start, true);
+  else if (eat(p, "if")) {
     paren(p);
     int no = op(p, OP_JF);
-    statement(p);
+    branch(p);
     if (eat(p, "else")) {
       int end = op(p, OP_JUMP);
       patch(p, no);
-      statement(p);
+      branch(p);
       patch(p, end);
     } else
       patch(p, no);

@@ -65,8 +65,9 @@ struct Obj {
 };
 struct JSContext {
   JSRuntime *rt;
-  V global, object_proto, array_proto, string_proto, function_proto,
-      number_proto, bool_proto, regex_proto, error;
+  V global, unset; // names of scripts whose let or const has not run yet
+  V object_proto, array_proto, string_proto, function_proto, number_proto,
+      bool_proto, regex_proto, error;
   bool compat, failed, fatal;
   void *opaque;
   Obj *objects;

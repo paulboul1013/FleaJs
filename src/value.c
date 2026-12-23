@@ -415,7 +415,7 @@ int del(Ctx *c, V v, Key key) {
   if (!p)
     return 1;
   Obj *o = v.o;
-  if (o->slots && equal(v, c->global)) {
+  if (o->slots && (equal(v, c->global) || equal(v, c->unset))) {
     // Close the probe cluster before moving the last entry into the hole.
     unsigned i = (unsigned)slot(o, key), mask = (unsigned)o->cap * 2 - 1;
     o->slots[i] = 0;

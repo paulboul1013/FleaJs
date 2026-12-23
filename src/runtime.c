@@ -146,10 +146,10 @@ void collect(Ctx *c, Obj *boundary, V *stack, int sp) {
     mark(&work, (V){.tag = OBJ, .o = o});
   for (int i = 0; i < sp; i++)
     mark(&work, stack[i]);
-  V fixed[] = {c->global,       c->object_proto,   c->array_proto,
-               c->string_proto, c->function_proto, c->number_proto,
-               c->bool_proto,   c->regex_proto,    c->error,
-               c->oom};
+  V fixed[] = {c->global,       c->unset,        c->object_proto,
+               c->array_proto,  c->string_proto, c->function_proto,
+               c->number_proto, c->bool_proto,   c->regex_proto,
+               c->error,        c->oom};
   for (size_t i = 0; i < sizeof fixed / sizeof *fixed; i++)
     mark(&work, fixed[i]);
   mark_key(c->length);
@@ -205,6 +205,7 @@ Ctx *flea_new_context(JSRuntime *r, FleaMode mode) {
   c->oom = str(c, "InternalError: out of memory");
   c->object_proto = object(c, JS_NULL);
   c->global = object(c, c->object_proto);
+  c->unset = object(c, JS_NULL);
   c->function_proto = object(c, c->object_proto);
   c->array_proto = object(c, c->object_proto);
   c->string_proto = object(c, c->object_proto);

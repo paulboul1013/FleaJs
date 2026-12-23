@@ -16,27 +16,28 @@ static void declare(Ctx *c, V env, Obj **names) {
     *p = (Prop){.key = p->key, .get = JS_NULL, .hidden = p->hidden};
   }
 }
-// Scripts share the global object. None may repeat a let or const.
+// Scripts share the global object. None may repeat a let or const, or use them
+// for a property that is there to stay.
 static void declare_script(Ctx *c, Code *code) {
-  Obj **lists[] = {code->names, code->vars};
   for (int i = 0; i < 2; i++)
-    for (Obj **name = lists[i]; name && *name; name++) {
+    for (Obj **name = i ? code->vars : code->names; name && *name; name++) {
       Prop *p = own_key(c->global, name_key(*name));
-      if (p && p->lexical) {
+      if (own_key(c->unset, name_key(*name)) ||
+          (p && (p->lexical || (!i && p->fixed)))) {
         fail(c, "SyntaxError", "Identifier '%s' has already been declared",
              (*name)->str);
         return;
       }
     }
-  for (Obj **name = code->names; name && *name; name++) {
-    Prop *p = own_key(c->global, name_key(*name));
-    if (p && p->fixed)
-      continue; // DEF assigns to it
-    declare(c, c->global, (Obj *[]){*name, NULL});
-    p = own_key(c->global, name_key(*name));
-    if (p)
-      p->lexical = true;
-  }
+  declare(c, c->unset, code->names);
+}
+// The global object is the outermost scope, but the names that scripts declare
+// come before it.
+static Prop *global_variable(Ctx *c, Key name) {
+  Prop *p = c->unset.o->count ? own_key(c->unset, name) : NULL;
+  if (!p)
+    p = own_key(c->global, name);
+  return p ? p : lookup(c, c->global, name);
 }
 static void check_set(Ctx *c, Prop *p) {
   if (p && is_unset(p))
@@ -44,24 +45,50 @@ static void check_set(Ctx *c, Prop *p) {
          key_name(p->key)->str);
 }
 static V resolve(Ctx *c, V env, Key name) {
-  for (V v = env; v.tag == OBJ; v = v.o->env) {
-    Prop *p = own_key(v, name);
-    if (p) {
-      check_set(c, p);
-      return v;
-    }
+  Prop *p = NULL;
+  for (Obj *global = c->global.o; env.o != global; env = env.o->env)
+    if ((p = own_key(env, name)))
+      break;
+  if (!p) {
+    p = global_variable(c, name);
+    env = p ? c->global : JS_UNDEFINED;
   }
-  Prop *p = lookup(c, c->global, name);
   check_set(c, p);
-  return p ? c->global : JS_UNDEFINED;
+  return env;
 }
 static Prop *variable(Ctx *c, V env, Key name) {
-  for (V v = env; v.tag == OBJ; v = v.o->env) {
-    Prop *p = own_key(v, name);
-    if (p)
+  Prop *p;
+  for (Obj *global = c->global.o; env.o != global; env = env.o->env)
+    if ((p = own_key(env, name)))
       return p;
+  return global_variable(c, name);
+}
+// Run a DEF. The value becomes that of a parameter if a variable is named so.
+static void set_up(Ctx *c, Code *code, V env, const Ins *in, V *value) {
+  Key key = name_key(in->literal);
+  if (in->i == 3) {
+    if (own_key(env, key))
+      return;
+    Prop *param = code->split ? own_key(env.o->env, key) : NULL;
+    if (param)
+      *value = param->value;
   }
-  return lookup(c, c->global, name);
+  bool lexical = in->i < 2 && env.o == c->global.o;
+  if (lexical)
+    del(c, c->unset, key);
+  Prop *p = define_key(c, env, key);
+  if (!p)
+    return;
+  if (p->constant)
+    JS_ThrowTypeError(c, "constant '%s' redeclared", in->literal->str);
+  else if ((p->accessor || p->readonly) && (in->i == 2 || p->fixed))
+    put_key(c, env, key, *value); // a global that is not a plain variable
+  else
+    *p = (Prop){.key = key,
+                .value = *value,
+                .hidden = p->hidden,
+                .constant = in->i == 1,
+                .lexical = lexical || p->lexical};
 }
 static V closure(Ctx *c, Code *code, V env, V self) {
   V fn = object(c, c->function_proto);
@@ -164,7 +191,8 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     for (int i = 0; i < code->argc; i++)
       put_key(c, env, name_key(code->params[i]),
               i < argc ? args[i] : JS_UNDEFINED);
-    declare(c, env, code->names);
+    if (code->names)
+      declare(c, env, code->names);
   } else
     declare_script(c, code);
   V local = env, result = JS_UNDEFINED;
@@ -258,7 +286,8 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       env = env.o->env;
       break;
     case OP_BODY:
-      env = local = scope(c, env);
+      if (in.i)
+        env = local = scope(c, env);
       declare(c, env, in.names);
       break;
     case OP_SWAP:
@@ -269,14 +298,18 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       break;
     case OP_LOAD: {
       Prop *p = variable(c, env, name_key(in.literal));
-      if (!p && !n)
-        fail(c, "ReferenceError", "%s is not defined", in.literal->str);
-      // Only the global object can hold a real getter.
-      if (p && p->get.tag != UNDEF) {
+      a = JS_UNDEFINED;
+      if (!p) {
+        if (!n)
+          fail(c, "ReferenceError", "%s is not defined", in.literal->str);
+      } else if (p->get.tag == UNDEF)
+        a = p->value;
+      else {
         check_set(c, p);
-        PUSH(c->failed ? JS_UNDEFINED : call(c, p->get, c->global, 0, NULL));
-      } else
-        PUSH(p ? p->value : JS_UNDEFINED);
+        if (!c->failed) // only the global object can hold a real getter
+          a = call(c, p->get, c->global, 0, NULL);
+      }
+      PUSH(a);
       break;
     }
     case OP_STORE:
@@ -286,37 +319,9 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       else
         put_key(c, a.tag == UNDEF ? c->global : a, name_key(in.literal), TOP);
       break;
-    case OP_DEF: {
-      a = n >= 2 ? local : env;
-      if (n == 3 && own_key(a, name_key(in.literal)))
-        break;
-      if (n == 3 && code->split) {
-        // A variable named like a parameter starts out with its value.
-        Prop *param = own_key(a.o->env, name_key(in.literal));
-        if (param)
-          TOP = param->value;
-      }
-      Prop *p = define_key(c, a, name_key(in.literal));
-      if (p && is_unset(p)) {
-        p->value = TOP;
-        p->constant = n == 1;
-        p->get = JS_UNDEFINED;
-      } else if (p) {
-        if (p->constant)
-          JS_ThrowTypeError(c, "constant '%s' redeclared", in.literal->str);
-        else if ((p->accessor || p->readonly) && (n == 2 || p->fixed))
-          put_key(c, a, p->key, TOP); // a global that is not a plain variable
-        else {
-          Prop variable = {.key = p->key,
-                           .value = TOP,
-                           .hidden = p->hidden,
-                           .constant = n == 1,
-                           .lexical = p->lexical};
-          *p = variable;
-        }
-      }
+    case OP_DEF:
+      set_up(c, code, n >= 2 ? local : env, &in, &TOP);
       break;
-    }
     case OP_OBJ:
       PUSH(object(c, c->object_proto));
       break;

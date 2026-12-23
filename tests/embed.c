@@ -278,6 +278,8 @@ int main(void) {
       "(a) => { let a; };",
       "try { } catch (e) { let e; }",
       "try { } catch ([e]) { var e; }",
+      "try { } catch ([e]) { let e; }",
+      "let undefined;",
       "function f(a, a) { }",
       "(a, a) => 1;",
       "function f(a, [a]) { }",
@@ -310,6 +312,20 @@ int main(void) {
   }
   v = eval(c, "ran === false && once === 1 && fixed === 2");
   CHECK(JS_IsBool(v) && JS_ToBool(c, v));
+  // Until its declaration runs, a name is no property of the global object. One
+  // that is there keeps its value.
+  JS_FreeValue(c, eval(c, "globalThis.app = 7;"));
+  v = eval(c, "let had = 'late' in globalThis; let late = 1;"
+              "const app = globalThis.app || 8; !had && app === 7");
+  CHECK(JS_IsBool(v) && JS_ToBool(c, v));
+  // If that never happens, nothing can use the name or declare it again.
+  CHECK(JS_IsException(eval(c, "let never = missing;")));
+  JS_FreeValue(c, JS_GetException(c));
+  const char *unusable[] = {"never;", "never = 1;", "let never = 1;"};
+  for (size_t i = 0; i < sizeof unusable / sizeof *unusable; i++) {
+    CHECK(JS_IsException(eval(c, unusable[i])));
+    JS_FreeValue(c, JS_GetException(c));
+  }
   v = eval(c, "1+2");
   CHECK(JS_IsNumber(v) && v.n == 3);
   JS_FreeContext(c);

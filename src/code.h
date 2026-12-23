@@ -14,7 +14,8 @@ typedef enum {
   OP_ENTER, // start a scope that has the given names, all still unset
   OP_CLONE_SCOPE,
   OP_LEAVE,
-  OP_BODY, // the same for a function body, apart from its parameters
+  OP_BODY, // the same for a function body, once the parameters are set. It
+           // shares their scope unless i.
   OP_SWAP,
   OP_LOAD,
   OP_STORE,

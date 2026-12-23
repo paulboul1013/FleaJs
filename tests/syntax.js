@@ -186,13 +186,23 @@ same(early.join(), "ReferenceError,ReferenceError,ReferenceError,ReferenceError,
 tried(() => tardy);
 same(early.pop(), undefined);
 
+// Parameters and patterns do not see what the block after them declares.
+early = [];
+(function (a = shade) { early.push(a); let shade = "body"; early.push(shade); })();
+(({a = shade}, b = a) => { tried(() => shade); const shade = "body"; early.push(b + shade); })({});
+(function (a = () => shade) { let shade = "body"; early.push(a() + shade); })();
+try { throw []; } catch ([a = shade, b = () => shade]) { let shade = "caught"; early.push(a, b(), shade); }
+same(early.join(), "outer,body,ReferenceError,outerbody,outerbody,outer,outer,caught");
+
 // A function can be used in all of its block.
 function whose() { return "outer"; }
 early = [];
+const turned = true;
 for (const turn of [1, 2]) { early.push(whose()); function whose() { return turn; } }
 switch (2) { case 1: function whose() { return "case"; } case 2: early.push(whose()); }
 { early.push(even(4)); function even(n) { return n ? odd(n - 1) : "even"; } function odd(n) { return n ? even(n - 1) : "odd"; } }
-same(early.join(), "1,2,case,even");
+{ if (!turned) function whose() { return "branch"; } early.push(whose()); }
+same(early.join(), "1,2,case,even,outer");
 
 // The same name in another scope is another variable.
 { let shade = 1; { let shade = 2; { var within = shade; } } same(shade + within, 3); }
