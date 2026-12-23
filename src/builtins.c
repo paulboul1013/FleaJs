@@ -75,14 +75,7 @@ FN(keys) {
   UNUSED();
   if (ARG(0).tag != OBJ)
     return JS_ThrowTypeError(c, "expected object");
-  V out = array(c);
-  int j = 0;
-  for (int i = 0; i < a[0].o->count && !c->failed; i++) {
-    Prop *p = &a[0].o->props[i];
-    if (!p->hidden)
-      put_key(c, out, index_key(c, j++), key_string(c, p->key));
-  }
-  return out;
+  return own_names(c, a[0]);
 }
 FN(define_property) {
   UNUSED();

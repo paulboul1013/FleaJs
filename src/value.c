@@ -257,6 +257,43 @@ V get(Ctx *c, V v, const char *name) {
     return JS_EXCEPTION;
   return v.tag == UNDEF || v.tag == NIL ? unreadable(c, v, name) : JS_UNDEFINED;
 }
+static int by_index(const void *a, const void *b) {
+  uint32_t x = key_index(*(const Key *)a), y = key_index(*(const Key *)b);
+  return (x > y) - (x < y);
+}
+// Indices ascending, then names in the order they were added.
+Key *own_keys(Ctx *c, V v, size_t *count) {
+  *count = 0;
+  Obj *o = v.o;
+  Key *keys = o->count ? mem(c, NULL, (size_t)o->count * sizeof *keys) : NULL;
+  if (!keys)
+    return NULL;
+  size_t n = 0;
+  bool sorted = true;
+  for (int i = 0; i < o->count; i++) {
+    Key key = o->props[i].key;
+    if (o->props[i].hidden || !is_index(key))
+      continue;
+    sorted = sorted && (!n || key_index(keys[n - 1]) < key_index(key));
+    keys[n++] = key;
+  }
+  if (!sorted)
+    qsort(keys, n, sizeof *keys, by_index);
+  for (int i = 0; i < o->count; i++)
+    if (!o->props[i].hidden && !is_index(o->props[i].key))
+      keys[n++] = o->props[i].key;
+  *count = n;
+  return keys;
+}
+V own_names(Ctx *c, V v) {
+  V out = array(c);
+  size_t count;
+  Key *keys = own_keys(c, v, &count);
+  for (size_t i = 0; i < count && !c->failed; i++)
+    put_key(c, out, index_key(c, i), key_string(c, keys[i]));
+  mem(c, keys, 0);
+  return out;
+}
 int del(Ctx *c, V v, Key key) {
   Prop *p = own_key(v, key);
   if (!p)

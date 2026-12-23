@@ -365,14 +365,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       break;
     case OP_KEYS:
       a = POP();
-      b = array(c);
-      if (a.tag == OBJ)
-        for (int i = 0; i < a.o->count && !c->failed; i++) {
-          Prop *p = &a.o->props[i];
-          if (!p->hidden)
-            append(c, b, key_string(c, p->key));
-        }
-      PUSH(b);
+      PUSH(a.tag == OBJ ? own_names(c, a) : array(c));
       break;
     case OP_UPDATE: {
       Key key;

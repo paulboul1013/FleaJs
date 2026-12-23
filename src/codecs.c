@@ -253,18 +253,12 @@ static void encode(Buf *b, V v, Obj **path, int depth) {
     path[depth] = v.o;
     bool list = v.o->array;
     byte(b, list ? '[' : '{');
-    size_t count = list ? v.o->len : (size_t)v.o->count;
+    size_t count = v.o->len;
+    // A getter may add or delete keys, so walk a copy.
+    Key *keys = list ? NULL : own_keys(c, v, &count);
     bool comma = false;
     for (size_t i = 0; i < count && !c->failed; i++) {
-      Key key;
-      if (list)
-        key = index_key(c, i);
-      else {
-        if (i >= (size_t)v.o->count || v.o->props[i].hidden)
-          continue;
-        key = v.o->props[i].key;
-      }
-      // A getter may delete its own key. Write it before calling get.
+      Key key = list ? index_key(c, i) : keys[i];
       size_t mark = b->len;
       if (comma)
         byte(b, ',');
@@ -276,7 +270,7 @@ static void encode(Buf *b, V v, Obj **path, int depth) {
         } else {
           V text = key_string(c, key);
           if (text.tag != STR)
-            return;
+            break;
           quote(b, text.o->str, text.o->len);
         }
         byte(b, ':');
@@ -289,6 +283,7 @@ static void encode(Buf *b, V v, Obj **path, int depth) {
       comma = true;
       encode(b, child, path, depth + 1);
     }
+    mem(c, keys, 0);
     byte(b, list ? ']' : '}');
     return;
   }

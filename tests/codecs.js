@@ -20,3 +20,14 @@ if (/\b/.test("") || /\b/.test(" -") || /\bx/.exec("ax x").index !== 3) throw "b
 if (!/a\Bb/.test("ab") || /\Bx/.test("x") || !/\B/.test("")) throw "non-boundary";
 if (!/[\b]/.test("\b") || /[\b]/.test("b")) throw "backspace class";
 if ("ab, c".split(/\b/).join("|") !== "ab|, |c" || !/^(\bfoo|bar)\b$/i.test("FOO")) throw "boundary split";
+if (JSON.stringify({b:1, 10:2, a:3, 9:4}) !== '{"9":4,"10":2,"b":1,"a":3}') throw "key order";
+if (JSON.stringify(JSON.parse('{"z":1,"2":{"y":1,"1":2}}')) !== '{"2":{"1":2,"y":1},"z":1}') throw "nested key order";
+// The keys are settled before the first getter runs.
+let shifting = {};
+Object.defineProperty(shifting, "first", {enumerable:true, get:function() {
+  delete shifting.gone; delete shifting.first; shifting.late = 1; shifting[0] = 1;
+  for (let i = 0; i < 9; i++) shifting["more" + String(i)] = i;
+  return "x";
+}});
+shifting.gone = 1; shifting.last = 2;
+if (JSON.stringify(shifting) !== '{"first":"x","last":2}') throw "changing keys";

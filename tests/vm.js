@@ -61,10 +61,17 @@ check(delete box[joined] && !("name" in box) && delete box["5"] && box[5]===unde
 box.name=4;
 check(box.name===4 && JSON.parse("{\"name\":7,\"5\":8}")[joined]===7);
 let edge=[]; edge[4294967295]=1; check(edge.length===0);
-edge["3"]=1; check(edge.length===4 && Object.keys(edge).join()==="4294967295,3");
+edge["3"]=1; check(edge.length===4 && Object.keys(edge).join()==="3,4294967295");
 edge.length=2; check(edge.length===2 && Object.keys(edge).join()==="4294967295");
-let order=[]; for (const k in {b:1, 2:1, a:1, 1:1}) order.push(typeof k+k);
-check(order.join()==="stringb,string2,stringa,string1");
+// Indices come first, ascending, then names in the order they were added.
+let mixed={b:1, 10:1, a:1, 9:1, "01":1, 4294967294:1, "-1":1, 0:1}, order=[];
+for (const k in mixed) order.push(typeof k+k);
+check(order.join()==="string0,string9,string10,string4294967294,stringb,stringa,string01,string-1");
+check(Object.keys(mixed).join()==="0,9,10,4294967294,b,a,01,-1");
+delete mixed.b; delete mixed[9]; mixed.b=2; mixed.a=2; mixed[9]=2;
+check(Object.keys(mixed).join()==="0,9,10,4294967294,a,01,-1,b");
+let sparse=[]; sparse[3]=1; sparse.x=1; sparse[1]=1;
+check(Object.keys(sparse).join()==="1,3,x");
 Object.defineProperty(box, "la"+"zy", {get:function(){return this.name+1;}});
 check(box.lazy===5 && "text"["length"]===4 && "text"["1"]==="e" && "text"[1]==="e");
 let wide={}; for (let i=0;i<40;i++) { wide["k"+String(i)]=i; wide[i]=-i; }
