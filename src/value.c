@@ -1,4 +1,4 @@
-#include "internal.h"
+#include "code.h"
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
@@ -118,12 +118,13 @@ V array(Ctx *c) {
   v.o->array = true;
   return v;
 }
-V native(Ctx *c, Native fn, const char *name) {
+V native(Ctx *c, Native fn, const char *name, int arity) {
   V v = object(c, c->function_proto);
   if (v.tag == OBJ) {
     v.o->native = fn;
-    Key key = make_key(c, name);
-    put(c, v, "name", key.bits ? key_string(c, key) : JS_EXCEPTION);
+    v.o->arity = arity;
+    Key key = make_key(c, name ? name : "");
+    v.o->self = key.bits ? key_string(c, key) : JS_UNDEFINED;
   }
   return c->failed ? JS_EXCEPTION : v;
 }
@@ -210,15 +211,28 @@ V prototype(Ctx *c, V v) {
   }
 }
 V unbox(V v) { return v.tag == OBJ && v.o->kind == BOX_OBJECT ? v.o->self : v; }
-// Lengths and the characters of a string are not stored as properties.
+// What a function is called and the characters and length of things are not
+// stored as properties.
 static bool built_in(Ctx *c, V v, Key key) {
-  if (!is_index(key) && key.bits != c->length.bits)
+  if (!is_index(key) && key.bits != c->length.bits && key.bits != c->name.bits)
+    return false;
+  if (callable(v))
+    return !is_index(key) && v.o->kind != CHANGED_FUNCTION;
+  if (key.bits == c->name.bits)
     return false;
   V text = unbox(v);
   return text.tag == STR ? !is_index(key) || key_index(key) < unit_length(text)
                          : v.tag == OBJ && v.o->array && !is_index(key);
 }
 static V built_in_value(Ctx *c, V v, Key key) {
+  if (callable(v)) {
+    Code *code = v.o->code;
+    if (key.bits == c->length.bits)
+      return num(code ? code->argc : v.o->arity);
+    return !code        ? v.o->self
+           : code->name ? key_string(c, name_key(code->name))
+                        : str(c, "");
+  }
   V text = unbox(v);
   if (!is_index(key))
     return num((double)(text.tag == STR ? unit_length(text) : v.o->len));
@@ -230,10 +244,13 @@ static V built_in_value(Ctx *c, V v, Key key) {
 // The first object from v upwards that has the key, or undefined. Its property
 // goes to p, or NULL if the key is built in.
 static V owner(Ctx *c, V v, Key key, Prop **p) {
-  for (int n = 0; n < 512 && v.tag != NIL; n++, v = prototype(c, v)) {
+  bool common = !is_index(key) && key.bits != c->length.bits &&
+                key.bits != c->name.bits; // built in nowhere
+  for (int n = 0; n < 512 && v.tag != NIL; n++) {
     *p = own_key(v, key);
-    if (*p || built_in(c, v, key))
+    if (*p || (!common && built_in(c, v, key)))
       return v;
+    v = v.tag == OBJ ? v.o->proto : prototype(c, v);
   }
   *p = NULL;
   return JS_UNDEFINED;
@@ -259,11 +276,26 @@ V get_key(Ctx *c, V v, Key key) {
     return JS_EXCEPTION;
   if (v.tag == UNDEF || v.tag == NIL)
     return unreadable(c, v, key_chars(key, (char[KEY_CHARS]){0}));
+  if (v.tag == OBJ && v.o->array && key.bits == c->length.bits)
+    return num(v.o->len);
   Prop *p;
   V from = owner(c, v, key, &p);
   if (!p)
     return from.tag == UNDEF ? JS_UNDEFINED : built_in_value(c, from, key);
   return p->get.tag == OBJ ? call(c, p->get, v, 0, NULL) : p->value;
+}
+void change_function(Ctx *c, V v) {
+  Key keys[] = {c->length, c->name};
+  for (int i = 0; i < 2; i++) {
+    V value = built_in_value(c, v, keys[i]);
+    Prop *p = define_key(c, v, keys[i]);
+    if (p) {
+      p->value = value;
+      p->hidden = p->readonly = true;
+    }
+  }
+  if (!c->failed)
+    v.o->kind = CHANGED_FUNCTION;
 }
 V get(Ctx *c, V v, const char *name) {
   Key key = find_key(c, name);
@@ -308,16 +340,21 @@ Key *own_keys(Ctx *c, V v, size_t *count) {
   *count = n;
   return keys;
 }
+void add_element(Ctx *c, V array, size_t i, V x) {
+  Prop *p = c->failed ? NULL : define_key(c, array, index_key(c, i));
+  if (p)
+    p->value = x;
+}
 // Add the names that owner has and nothing before it on the way from v does.
 static void add_names(Ctx *c, V out, V v, V owner) {
   size_t count;
   Key *keys = own_keys(c, owner, &count);
   for (size_t i = 0; i < count && !c->failed; i++) {
     V o = v;
-    while (!equal(o, owner) && !has_own_key(c, o, keys[i]))
+    while (o.o != owner.o && !has_own_key(c, o, keys[i]))
       o = prototype(c, o);
-    if (equal(o, owner))
-      put_key(c, out, index_key(c, out.o->len), key_string(c, keys[i]));
+    if (o.o == owner.o)
+      add_element(c, out, out.o->len, key_string(c, keys[i]));
   }
   mem(c, keys, 0);
 }
@@ -346,6 +383,8 @@ int del(Ctx *c, V v, Key key) {
     unreadable(c, v, key_chars(key, (char[KEY_CHARS]){0}));
     return -1;
   }
+  if (callable(v) && built_in(c, v, key))
+    change_function(c, v);
   Prop *p = own_key(v, key);
   if (p ? p->fixed : built_in(c, v, key))
     return refuse(c, "cannot delete '%s'", key);
@@ -417,7 +456,7 @@ int put_key(Ctx *c, V v, Key key, V x) {
   Obj *o = v.o;
   // An inherited property has a say too, unless it is a plain one.
   Prop *p = own_key(v, key), *rule = p;
-  V from = p ? v : owner(c, v, key, &rule);
+  V from = p || built_in(c, v, key) ? v : owner(c, o->proto, key, &rule);
   if (rule && rule->accessor) {
     if (rule->set.tag != OBJ)
       return refuse(c, "cannot set '%s', which has no setter", key);
@@ -481,6 +520,16 @@ bool equal(V a, V b) {
     return true;
   }
 }
+// Ask an object for a primitive, trying the method that suits the use first.
+static V convert(Ctx *c, V v, bool text) {
+  for (int i = 0; i < 2; i++) {
+    V fn = get(c, v, text != i ? "toString" : "valueOf");
+    V result = callable(fn) ? call(c, fn, v, 0, NULL) : v;
+    if (result.tag != OBJ)
+      return result;
+  }
+  return JS_ThrowTypeError(c, "cannot convert object to primitive");
+}
 V tostring(Ctx *c, V v) {
   if (c->failed)
     return JS_EXCEPTION;
@@ -495,31 +544,13 @@ V tostring(Ctx *c, V v) {
     return str(c, "null");
   case UNDEF:
     return str(c, "undefined");
-  case OBJ: {
-    V fn = get(c, v, "toString");
-    if (fn.tag == OBJ) {
-      V t = call(c, fn, v, 0, NULL);
-      if (t.tag == OBJ)
-        return JS_ThrowTypeError(c, "cannot convert object to primitive");
-      return tostring(c, t);
-    }
-    return str(c, "[object Object]");
-  }
+  case OBJ:
+    return tostring(c, convert(c, v, true));
   default:
     return JS_EXCEPTION;
   }
 }
-V primitive(Ctx *c, V v) {
-  if (v.tag != OBJ)
-    return v;
-  V fn = get(c, v, "valueOf");
-  if (fn.tag == OBJ && (fn.o->native || fn.o->code)) {
-    V t = call(c, fn, v, 0, NULL);
-    if (t.tag != OBJ)
-      return t;
-  }
-  return tostring(c, v);
-}
+V primitive(Ctx *c, V v) { return v.tag == OBJ ? convert(c, v, false) : v; }
 double tonumber(Ctx *c, V v) {
   if (v.tag == OBJ)
     v = primitive(c, v);

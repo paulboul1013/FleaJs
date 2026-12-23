@@ -153,6 +153,7 @@ void collect(Ctx *c, Obj *boundary, V *stack, int sp) {
   for (size_t i = 0; i < sizeof fixed / sizeof *fixed; i++)
     mark(&work, fixed[i]);
   mark_key(c->length);
+  mark_key(c->name);
   for (Obj *o = c->objects; o; o = o->next)
     if (o->roots)
       mark(&work, (V){.tag = OBJ, .o = o});
@@ -200,6 +201,7 @@ Ctx *flea_new_context(JSRuntime *r, FleaMode mode) {
   c->rt = r;
   c->compat = mode == FLEA_COMPAT;
   c->length = make_key(c, "length");
+  c->name = make_key(c, "name");
   c->oom = str(c, "InternalError: out of memory");
   c->object_proto = object(c, JS_NULL);
   c->global = object(c, c->object_proto);
@@ -255,13 +257,7 @@ static V errorv(Ctx *c, const char *kind, const char *fmt, va_list ap) {
     return JS_EXCEPTION;
   char buf[768];
   vsnprintf(buf, sizeof buf, fmt, ap);
-  Prop *ctor = own(c, c->global, kind);
-  if (!ctor)
-    ctor = own(c, c->global, "Error");
-  Prop *proto = ctor ? own(c, ctor->value, "prototype") : NULL;
-  V e = object(c, proto ? proto->value : c->object_proto);
-  put(c, e, "name", str(c, kind));
-  put(c, e, "message", str(c, buf));
+  V e = make_error(c, kind, str(c, buf));
   if (!c->failed) {
     c->error = e;
     c->failed = true;
@@ -317,11 +313,9 @@ V JS_NewInt64(Ctx *c, int64_t n) {
   return num((double)n);
 }
 V JS_NewCFunction(Ctx *c, Native fn, const char *name, int argc) {
-  V v = native(c, fn, name);
-  if (v.tag == OBJ) {
+  V v = native(c, fn, name, argc);
+  if (v.tag == OBJ)
     v.o->host = true;
-    put(c, v, "length", num(argc));
-  }
   return root(v);
 }
 V JS_GetPropertyStr(Ctx *c, V v, const char *key) {

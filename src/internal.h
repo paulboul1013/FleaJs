@@ -21,7 +21,16 @@ typedef struct Prop {
   bool hidden, readonly, fixed, accessor, constant;
 } Prop;
 typedef struct Code Code;
-enum { PLAIN_OBJECT, ARGUMENTS_OBJECT, BOX_OBJECT, REGEX_OBJECT };
+enum {
+  PLAIN_OBJECT,
+  ARGUMENTS_OBJECT,
+  BOX_OBJECT,
+  ERROR_OBJECT,
+  REGEX_OBJECT,
+  MATH_OBJECT,
+  JSON_OBJECT,
+  CHANGED_FUNCTION // its name and length are ordinary properties now
+};
 struct Obj {
   Obj *next;
   bool marked, array, uncatchable, host, interned;
@@ -30,7 +39,10 @@ struct Obj {
   Obj *gray;
   int *slots;
   int roots;
-  unsigned hash; // of an interned string
+  union {
+    unsigned hash; // of an interned string
+    int arity;     // of a native function, which keeps its name as self
+  };
   char *str;
   size_t len;
   Prop *props;
@@ -54,7 +66,7 @@ struct JSContext {
   Code *codes;
   Obj **names; // hash table of interned strings, held weakly
   size_t name_cap, name_count;
-  Key length;
+  Key length, name;
   Obj *wide_owner; // the string last searched as UTF-16, until collection
   uint16_t *wide;
   unsigned depth, ticks;
@@ -108,6 +120,7 @@ V get(Ctx *, V, const char *);
 V get_key(Ctx *, V, Key);
 int put(Ctx *, V, const char *, V);
 int put_key(Ctx *, V, Key, V);
+void add_element(Ctx *, V array, size_t, V); // whatever its prototype says
 Prop *own(Ctx *, V, const char *);
 Prop *own_key(V, Key);
 Prop *define(Ctx *, V, const char *);
@@ -122,9 +135,13 @@ V own_names(Ctx *, V);                  // the same, as an array of strings
 double array_length(Ctx *, V);          // or -1 after throwing
 V all_names(Ctx *, V); // with the inherited ones, remembering the object
 int refuse(Ctx *, const char *fmt, Key); // 0, or -1 after throwing if strict
-bool callable(V);
+static inline bool callable(V v) {
+  return v.tag == OBJ && (v.o->native || v.o->code);
+}
 V call(Ctx *, V fn, V self, int argc, V *args);
-V native(Ctx *, Native, const char *);
+V native(Ctx *, Native, const char *name, int arity);
+void change_function(Ctx *, V); // before its name or length may change
+V make_error(Ctx *, const char *kind, V message);
 V tostring(Ctx *, V);
 V primitive(Ctx *, V);
 double tonumber(Ctx *, V);

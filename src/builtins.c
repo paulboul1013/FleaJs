@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-#include "internal.h"
+#include "code.h"
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -32,7 +32,7 @@ static void install_fixed(Ctx *c, V obj, const char *key, V value) {
     p->readonly = p->fixed = true;
 }
 static V constructor(Ctx *c, const char *name, Native f, V proto) {
-  V fn = native(c, f, name);
+  V fn = native(c, f, name, 1);
   install(c, c->global, name, fn);
   install_fixed(c, fn, "prototype", proto);
   install(c, proto, "constructor", fn);
@@ -54,8 +54,35 @@ static int relative(double x, int len) {
     x += len;
   return x < 0 ? 0 : x > len ? len : (int)x;
 }
-bool callable(V v) { return v.tag == OBJ && (v.o->native || v.o->code); }
 
+typedef struct {
+  char *data;
+  size_t len, cap;
+} Buffer;
+static void append(Ctx *c, Buffer *b, V s) {
+  if (s.tag != STR || c->failed)
+    return;
+  if (s.o->len > SIZE_MAX / 2 - b->len) {
+    JS_ThrowOutOfMemory(c);
+    return;
+  }
+  size_t size = b->len + s.o->len + 1;
+  if (size > b->cap) {
+    char *p = mem(c, b->data, size * 2);
+    if (!p)
+      return;
+    b->data = p;
+    b->cap = size * 2;
+  }
+  b->len = append_text(b->data, b->len, s.o->str, s.o->len);
+}
+static V finish(Ctx *c, Buffer *b) {
+  V result =
+      c->failed ? JS_EXCEPTION : string(c, b->data ? b->data : "", b->len);
+  if (b->data)
+    mem(c, b->data, 0);
+  return result;
+}
 static V box_new(Ctx *c, V v) {
   V box = object(c, prototype(c, v));
   if (box.tag == OBJ) {
@@ -104,6 +131,8 @@ static V define_from(Ctx *c, V o, Key key, V d) {
     return JS_ThrowTypeError(c, "invalid accessor");
   bool visible = truth(listed.value), open = truth(loose.value),
        write = truth(writable.value);
+  if (callable(o) && has_own_key(c, o, key) && !own_key(o, key))
+    change_function(c, o);
   Prop *p = own_key(o, key), built_in;
   bool length = !p && o.o->array && key.bits == c->length.bits;
   if (!p && has_own_key(c, o, key)) {
@@ -199,8 +228,22 @@ FN(proto_set) {
 }
 FN(obj_string) {
   UNUSED();
-  return str(c, self.tag == OBJ && self.o->array ? "[object Array]"
-                                                 : "[object Object]");
+  static const char *const kinds[] = {
+      [PLAIN_OBJECT] = "Object", [ARGUMENTS_OBJECT] = "Arguments",
+      [ERROR_OBJECT] = "Error",  [REGEX_OBJECT] = "RegExp",
+      [MATH_OBJECT] = "Math",    [JSON_OBJECT] = "JSON"};
+  V v = unbox(self);
+  const char *kind = v.tag == UNDEF  ? "Undefined"
+                     : v.tag == NIL  ? "Null"
+                     : v.tag == BOOL ? "Boolean"
+                     : v.tag == NUM  ? "Number"
+                     : v.tag == STR  ? "String"
+                     : callable(v)   ? "Function"
+                     : v.o->array    ? "Array"
+                                     : kinds[v.o->kind];
+  char text[32];
+  snprintf(text, sizeof text, "[object %s]", kind);
+  return str(c, text);
 }
 FN(has_own) {
   UNUSED();
@@ -216,6 +259,23 @@ FN(keys) {
 FN(fn_new) {
   UNUSED();
   return JS_ThrowTypeError(c, "dynamic functions unsupported");
+}
+FN(nothing) {
+  UNUSED();
+  return JS_UNDEFINED;
+}
+FN(fn_string) {
+  UNUSED();
+  if (!callable(self))
+    return JS_ThrowTypeError(c, "expected function");
+  Code *code = self.o->code;
+  if (code)
+    return string(c, code->source, (size_t)code->length);
+  Buffer b = {0};
+  append(c, &b, str(c, "function "));
+  append(c, &b, self.o->self);
+  append(c, &b, str(c, "() { [native code] }"));
+  return finish(c, &b);
 }
 FN(fn_call) { return call(c, self, ARG(0), n ? n - 1 : 0, n ? a + 1 : NULL); }
 FN(fn_apply) {
@@ -245,7 +305,7 @@ FN(arr_new) {
     put(c, out, "length", a[0]);
   else
     for (int i = 0; i < n && !c->failed; i++)
-      put_key(c, out, index_key(c, i), a[i]);
+      add_element(c, out, i, a[i]);
   return out;
 }
 FN(is_array) {
@@ -288,8 +348,7 @@ FN(arr_slice) {
   V out = array(c);
   for (int i = start; i < end && !c->failed && tick(c); i++)
     if (has_key(c, self, index_key(c, i)))
-      put_key(c, out, index_key(c, i - start),
-              get_key(c, self, index_key(c, i)));
+      add_element(c, out, i - start, get_key(c, self, index_key(c, i)));
   put(c, out, "length", num(end > start ? end - start : 0));
   return out;
 }
@@ -325,9 +384,9 @@ static V iterate(Ctx *c, V self, int n, V *a, enum Action action) {
     if (action == REDUCE)
       out = v;
     if (action == MAP)
-      put_key(c, out, index_key(c, i), v);
+      add_element(c, out, i, v);
     if (action == FILTER && truth(v))
-      put_key(c, out, index_key(c, j++), item);
+      add_element(c, out, j++, item);
   }
   if (action == MAP)
     put(c, out, "length", num(len));
@@ -340,34 +399,6 @@ FN(filter) { return iterate(c, self, n, a, FILTER); }
 FN(each) { return iterate(c, self, n, a, EACH); }
 FN(reduce) { return iterate(c, self, n, a, REDUCE); }
 
-typedef struct {
-  char *data;
-  size_t len, cap;
-} Buffer;
-static void append(Ctx *c, Buffer *b, V s) {
-  if (s.tag != STR || c->failed)
-    return;
-  if (s.o->len > SIZE_MAX / 2 - b->len) {
-    JS_ThrowOutOfMemory(c);
-    return;
-  }
-  size_t size = b->len + s.o->len + 1;
-  if (size > b->cap) {
-    char *p = mem(c, b->data, size * 2);
-    if (!p)
-      return;
-    b->data = p;
-    b->cap = size * 2;
-  }
-  b->len = append_text(b->data, b->len, s.o->str, s.o->len);
-}
-static V finish(Ctx *c, Buffer *b) {
-  V result =
-      c->failed ? JS_EXCEPTION : string(c, b->data ? b->data : "", b->len);
-  if (b->data)
-    mem(c, b->data, 0);
-  return result;
-}
 FN(join) {
   Buffer b = {0};
   int len = length(c, self);
@@ -380,6 +411,10 @@ FN(join) {
       append(c, &b, tostring(c, item));
   }
   return finish(c, &b);
+}
+FN(arr_string) {
+  V fn = get(c, self, "join");
+  return callable(fn) ? call(c, fn, self, 0, NULL) : obj_string(c, self, n, a);
 }
 
 static V box(V self, V proto, V v) {
@@ -483,13 +518,12 @@ FN(split) {
   if (!width) {
     Units u = units(s);
     while ((u.p < u.end || u.low) && count < limit && !c->failed && tick(c))
-      put_key(c, out, index_key(c, count++), take_units(c, &u, 1));
+      add_element(c, out, count++, take_units(c, &u, 1));
     return out;
   }
   for (size_t i = 0; i < len && !c->failed && tick(c);) {
     if (width <= len - i && !memcmp(s.o->str + i, sep.o->str, width)) {
-      put_key(c, out, index_key(c, count++),
-              string(c, s.o->str + start, i - start));
+      add_element(c, out, count++, string(c, s.o->str + start, i - start));
       if (count == limit)
         return out;
       i += width;
@@ -497,8 +531,7 @@ FN(split) {
     } else
       i++;
   }
-  put_key(c, out, index_key(c, count),
-          string(c, s.o->str + start, len - start));
+  add_element(c, out, count, string(c, s.o->str + start, len - start));
   return out;
 }
 FN(upper) {
@@ -520,16 +553,27 @@ FN(trim) {
   return string(c, start,
                 (size_t)(trim_space(start, s.o->str + s.o->len) - start));
 }
-static V make_error(Ctx *c, const char *name, V message) {
-  V result = object(c, get(c, get(c, c->global, name), "prototype"));
+V make_error(Ctx *c, const char *name, V message) {
+  Prop *class = own(c, c->global, name);
+  Prop *proto = class ? own(c, class->value, "prototype") : NULL;
+  V result = object(c, proto ? proto->value : c->object_proto);
   if (message.tag != UNDEF)
     install(c, result, "message", tostring(c, message));
+  if (result.tag == OBJ)
+    result.o->kind = ERROR_OBJECT;
+  return c->failed ? JS_EXCEPTION : result;
+}
+static V error_new(Ctx *c, const char *name, V message, V options) {
+  V result = make_error(c, name, message);
+  Key cause = find_key(c, "cause");
+  if (options.tag == OBJ && cause.bits && has_key(c, options, cause))
+    install(c, result, "cause", get_key(c, options, cause));
   return result;
 }
 #define ERROR_FN(name)                                                         \
   FN(name) {                                                                   \
     UNUSED();                                                                  \
-    return make_error(c, #name, ARG(0));                                       \
+    return error_new(c, #name, ARG(0), ARG(1));                                \
   }
 ERROR_FN(Error)
 ERROR_FN(TypeError)
@@ -539,8 +583,9 @@ ERROR_FN(SyntaxError)
 ERROR_FN(ReferenceError)
 FN(error_string) {
   UNUSED();
-  V name = tostring(c, get(c, self, "name")),
-    msg = tostring(c, get(c, self, "message"));
+  V name = get(c, self, "name"), msg = get(c, self, "message");
+  name = name.tag == UNDEF ? str(c, "Error") : tostring(c, name);
+  msg = msg.tag == UNDEF ? str(c, "") : tostring(c, msg);
   if (name.tag != STR || msg.tag != STR)
     return JS_EXCEPTION;
   if (!msg.o->len)
@@ -627,10 +672,13 @@ FN(parse_integer) {
   bool valid = !radix || (radix >= 2 && radix <= 36);
   return num(valid ? integer_prefix(c, s, radix) : NAN);
 }
-#define METHOD(obj, key, fn) install(c, obj, key, native(c, fn, key))
+#define METHOD(obj, key, fn, arity)                                            \
+  install(c, obj, key, native(c, fn, key, arity))
 static V error_class(Ctx *c, const char *name, Native fn, V parent) {
   V p = object(c, parent);
-  constructor(c, name, fn, p);
+  V class = constructor(c, name, fn, p);
+  if (!c->failed && parent.o != c->object_proto.o)
+    class.o->proto = get(c, parent, "constructor");
   install(c, p, "name", str(c, name));
   return p;
 }
@@ -648,33 +696,36 @@ void builtins(Ctx *c) {
   install_fixed(c, g, "NaN", num(NAN));
   install_fixed(c, g, "Infinity", num(INFINITY));
   V obj = constructor(c, "Object", obj_new, o);
-  METHOD(obj, "create", create);
-  METHOD(obj, "keys", keys);
-  METHOD(obj, "defineProperty", define_property);
-  METHOD(o, "toString", obj_string);
-  METHOD(o, "hasOwnProperty", has_own);
+  METHOD(obj, "create", create, 2);
+  METHOD(obj, "keys", keys, 1);
+  METHOD(obj, "defineProperty", define_property, 3);
+  METHOD(o, "toString", obj_string, 0);
+  METHOD(o, "hasOwnProperty", has_own, 1);
   Prop *proto = define(c, o, "__proto__");
   if (proto)
     *proto = (Prop){.key = proto->key,
-                    .get = native(c, proto_get, "__proto__"),
-                    .set = native(c, proto_set, "__proto__"),
+                    .get = native(c, proto_get, "__proto__", 0),
+                    .set = native(c, proto_set, "__proto__", 1),
                     .hidden = true,
                     .accessor = true};
   constructor(c, "Function", fn_new, f);
-  METHOD(f, "call", fn_call);
-  METHOD(f, "apply", fn_apply);
+  f.o->native = nothing;
+  f.o->self = str(c, "");
+  METHOD(f, "toString", fn_string, 0);
+  METHOD(f, "call", fn_call, 1);
+  METHOD(f, "apply", fn_apply, 2);
   V arr = constructor(c, "Array", arr_new, a);
-  METHOD(arr, "isArray", is_array);
-  METHOD(a, "push", push);
-  METHOD(a, "pop", pop);
-  METHOD(a, "join", join);
-  METHOD(a, "toString", join);
-  METHOD(a, "map", map);
-  METHOD(a, "filter", filter);
-  METHOD(a, "forEach", each);
-  METHOD(a, "reduce", reduce);
-  METHOD(a, "slice", arr_slice);
-  METHOD(a, "indexOf", arr_index);
+  METHOD(arr, "isArray", is_array, 1);
+  METHOD(a, "push", push, 1);
+  METHOD(a, "pop", pop, 0);
+  METHOD(a, "join", join, 1);
+  METHOD(a, "toString", arr_string, 0);
+  METHOD(a, "map", map, 1);
+  METHOD(a, "filter", filter, 1);
+  METHOD(a, "forEach", each, 1);
+  METHOD(a, "reduce", reduce, 1);
+  METHOD(a, "slice", arr_slice, 2);
+  METHOD(a, "indexOf", arr_index, 1);
   constructor(c, "String", str_new, s);
   constructor(c, "Boolean", bool_new, c->bool_proto);
   V number = constructor(c, "Number", num_new, c->number_proto);
@@ -684,23 +735,24 @@ void builtins(Ctx *c) {
   for (int i = 0; i < 3 && !c->failed; i++) {
     primitives[i].o->kind = BOX_OBJECT;
     primitives[i].o->self = empty[i];
-    METHOD(primitives[i], "toString", i == 2 ? num_string : primitive_string);
-    METHOD(primitives[i], "valueOf", value_of);
+    METHOD(primitives[i], "toString", i == 2 ? num_string : primitive_string,
+           i == 2);
+    METHOD(primitives[i], "valueOf", value_of, 0);
   }
-  METHOD(number, "isNaN", number_nan);
-  METHOD(g, "isNaN", is_nan);
-  METHOD(g, "parseInt", parse_integer);
-  METHOD(s, "indexOf", str_index);
-  METHOD(s, "lastIndexOf", str_last);
-  METHOD(s, "includes", includes);
-  METHOD(s, "slice", str_slice);
-  METHOD(s, "split", split);
-  METHOD(s, "trim", trim);
-  METHOD(s, "toUpperCase", upper);
-  METHOD(s, "toLowerCase", lower);
+  METHOD(number, "isNaN", number_nan, 1);
+  METHOD(g, "isNaN", is_nan, 1);
+  METHOD(g, "parseInt", parse_integer, 2);
+  METHOD(s, "indexOf", str_index, 1);
+  METHOD(s, "lastIndexOf", str_last, 1);
+  METHOD(s, "includes", includes, 1);
+  METHOD(s, "slice", str_slice, 2);
+  METHOD(s, "split", split, 2);
+  METHOD(s, "trim", trim, 0);
+  METHOD(s, "toUpperCase", upper, 0);
+  METHOD(s, "toLowerCase", lower, 0);
   V e = error_class(c, "Error", Error, o);
   install(c, e, "message", str(c, ""));
-  METHOD(e, "toString", error_string);
+  METHOD(e, "toString", error_string, 0);
   error_class(c, "TypeError", TypeError, e);
   error_class(c, "SyntaxError", SyntaxError, e);
   error_class(c, "ReferenceError", ReferenceError, e);
@@ -708,22 +760,24 @@ void builtins(Ctx *c) {
   error_class(c, "InternalError", InternalError, e);
   V math = object(c, o);
   install(c, g, "Math", math);
-  METHOD(math, "floor", floor_fn);
-  METHOD(math, "ceil", ceil_fn);
-  METHOD(math, "round", round_fn);
-  METHOD(math, "min", minimum);
-  METHOD(math, "max", maximum);
-  METHOD(math, "abs", absolute);
-  METHOD(math, "sqrt", root_fn);
-  METHOD(math, "pow", power_fn);
+  if (math.tag == OBJ)
+    math.o->kind = MATH_OBJECT;
+  METHOD(math, "floor", floor_fn, 1);
+  METHOD(math, "ceil", ceil_fn, 1);
+  METHOD(math, "round", round_fn, 1);
+  METHOD(math, "min", minimum, 2);
+  METHOD(math, "max", maximum, 2);
+  METHOD(math, "abs", absolute, 1);
+  METHOD(math, "sqrt", root_fn, 1);
+  METHOD(math, "pow", power_fn, 2);
   install_fixed(c, math, "PI", num(acos(-1)));
   V performance = object(c, o);
   install(c, g, "performance", performance);
-  METHOD(performance, "now", monotonic_now);
+  METHOD(performance, "now", monotonic_now, 0);
   V console = object(c, o);
   install(c, g, "console", console);
-  METHOD(console, "log", print);
-  METHOD(console, "warn", print);
-  METHOD(console, "error", print);
-  METHOD(g, "print", print);
+  METHOD(console, "log", print, 0);
+  METHOD(console, "warn", print, 0);
+  METHOD(console, "error", print, 0);
+  METHOD(g, "print", print, 0);
 }

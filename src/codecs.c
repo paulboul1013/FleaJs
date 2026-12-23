@@ -133,7 +133,7 @@ static V read_value(Reader *r, int depth) {
       if (c->failed)
         return JS_EXCEPTION;
       if (list) {
-        put_key(c, out, index_key(c, index++), val);
+        add_element(c, out, index++, val);
       } else {
         Prop *p = define_key(c, out, key);
         if (!p)
@@ -1033,7 +1033,7 @@ FLAG(dotAll, 's')
 FLAG(sticky, 'y')
 FLAG(unicode, 'u')
 static void getter(Ctx *c, const char *name, Native fn) {
-  V get = native(c, fn, name);
+  V get = native(c, fn, name, 0);
   Prop *p = define(c, c->regex_proto, name);
   if (p) {
     p->get = get;
@@ -1042,16 +1042,18 @@ static void getter(Ctx *c, const char *name, Native fn) {
 }
 void codecs(Ctx *c) {
   V json = object(c, c->object_proto);
-  install(c, json, "parse", native(c, js_parse, "parse"));
-  install(c, json, "stringify", native(c, js_stringify, "stringify"));
+  if (json.tag == OBJ)
+    json.o->kind = JSON_OBJECT;
+  install(c, json, "parse", native(c, js_parse, "parse", 2));
+  install(c, json, "stringify", native(c, js_stringify, "stringify", 3));
   install(c, c->global, "JSON", json);
-  V regex = native(c, js_regex, "RegExp"), proto = c->regex_proto;
+  V regex = native(c, js_regex, "RegExp", 2), proto = c->regex_proto;
   install(c, c->global, "RegExp", regex);
   install(c, regex, "prototype", proto);
   install(c, proto, "constructor", regex);
-  install(c, proto, "exec", native(c, rx_exec, "exec"));
-  install(c, proto, "test", native(c, rx_test, "test"));
-  install(c, proto, "toString", native(c, rx_string, "toString"));
+  install(c, proto, "exec", native(c, rx_exec, "exec", 1));
+  install(c, proto, "test", native(c, rx_test, "test", 1));
+  install(c, proto, "toString", native(c, rx_string, "toString", 0));
   getter(c, "source", rx_source);
   getter(c, "flags", rx_flags);
   getter(c, "global", rx_global);

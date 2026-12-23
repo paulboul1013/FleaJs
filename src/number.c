@@ -163,7 +163,7 @@ static V decimal(Ctx *c, double x) {
     if (n > 1)
       *out++ = '.';
     memcpy(out, digits + 1, (size_t)n - 1);
-    snprintf(out + n - 1, 8, "e%+d", point - 1);
+    snprintf(out + n - 1, 16, "e%+d", point - 1);
     return str(c, text);
   }
   if (point <= 0) {

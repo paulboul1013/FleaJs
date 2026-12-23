@@ -17,7 +17,7 @@ typedef struct Loop {
 } Loop;
 typedef enum { END, ID, NUMBER, STRING, PUNCT } Kind;
 typedef struct {
-  const char *start, *next;
+  const char *start, *next, *previous; // end of the token before
   int line;
   Kind kind;
   bool newline;
@@ -117,9 +117,12 @@ static void advance(Parser *p) {
   Token *t = &p->t;
   const char *s = t->next;
   t->previous_line = t->line;
+  t->previous = s;
   t->newline = false;
   for (;;) {
-    for (int n; (n = space(s)); s += n)
+    for (int n; ((unsigned char)*s <= ' ' || (unsigned char)*s >= 128) &&
+                (n = space(s));
+         s += n)
       if (*s == '\n' || *s == '\r') {
         t->newline = true;
         if (*s == '\n' || s[1] != '\n')
@@ -182,7 +185,7 @@ static void advance(Parser *p) {
         "|=",   "&=",  "&&",  "||",  "**",  "<<",  ">>",  NULL};
     t->kind = PUNCT;
     int i = 0;
-    while (ops[i] && strncmp(s, ops[i], strlen(ops[i])))
+    while (ops[i] && (*s != *ops[i] || strncmp(s, ops[i], strlen(ops[i]))))
       i++;
     s += ops[i] ? strlen(ops[i]) : 1;
   }
@@ -411,7 +414,8 @@ static void hoist_declarations(Parser *p) {
   f->ins = sorted;
   f->cap = f->count;
 }
-static Signature function(Parser *p, Obj *name, bool arrow, Obj *single) {
+static Signature function(Parser *p, const char *start, Obj *name, bool arrow,
+                          Obj *single) {
   Signature parent = p->current;
   bool returned = p->returned;
   p->returned = false;
@@ -470,6 +474,8 @@ static Signature function(Parser *p, Obj *name, bool arrow, Obj *single) {
   }
   p->returned = returned;
   p->current = parent;
+  f->source = start;
+  f->length = (int)(p->t.previous - start);
   hoist_declarations(p);
   if (f->arrow && f->needs_arguments)
     outer->needs_arguments = true;
@@ -533,6 +539,15 @@ static int arguments(Parser *p, Signature sig) {
   expect(p, ")");
   return n;
 }
+// A lone function expression takes the name of what it is assigned to.
+static bool nameless(Parser *p, int before) {
+  Ins *i = last(p);
+  return p->code->count == before + 1 && i->op == OP_FN && !i->fn->name;
+}
+static void name_function(Parser *p, int before, Obj *name) {
+  if (nameless(p, before))
+    last(p)->fn->name = hold(name);
+}
 static void collection(Parser *p, bool arr) {
   advance(p);
   op(p, arr ? OP_ARRAY : OP_OBJ);
@@ -555,6 +570,7 @@ static void collection(Parser *p, bool arr) {
     } else {
       Obj *k = NULL;
       bool proto = false;
+      const char *start = p->t.start;
       if (eat(p, "[")) {
         expr(p, 1);
         expect(p, "]");
@@ -579,15 +595,21 @@ static void collection(Parser *p, bool arr) {
       proto = proto && is(p, ":");
       if (proto)
         op(p, OP_POP);
+      int before = p->code->count;
       if (eat(p, ":"))
         expr(p, 2);
-      else if (is(p, "("))
-        function(p, k, false, NULL);
-      else if (k)
+      else if (is(p, "(")) {
+        function(p, start, NULL, false, NULL);
+        last(p)->fn->method = true;
+      } else if (k)
         emit_name(p, OP_LOAD, 0, k);
       else
         error(p, "expected property value");
-      op(p, proto ? OP_PROTO : OP_FIELD);
+      Ins *key = p->code->ins + before - 1;
+      if (key->op == OP_STR && key->literal)
+        name_function(p, before, key->literal);
+      bool unnamed = !proto && nameless(p, before);
+      emit(p, proto ? OP_PROTO : OP_FIELD, unnamed, NULL);
     }
     if (!eat(p, ",")) {
       expect(p, end);
@@ -657,8 +679,9 @@ static Op primary(Parser *p) {
     return ref;
   }
   bool construct = eat(p, "new");
+  const char *start = p->t.start;
   if (is(p, "(") && arrow_params(p)) {
-    callee = function(p, NULL, true, NULL);
+    callee = function(p, start, NULL, true, NULL);
     value = TY_FUNCTION;
   } else if (eat(p, "(")) {
     ref = expr(p, 1);
@@ -670,7 +693,7 @@ static Op primary(Parser *p) {
     value = TY_OBJECT;
   } else if (eat(p, "function")) {
     Obj *name = p->t.kind == ID ? id(p) : NULL;
-    callee = function(p, name, false, NULL);
+    callee = function(p, start, name, false, NULL);
     value = TY_FUNCTION;
     last(p)->fn->needs_name = name != NULL;
   } else if (is(p, "/") || is(p, "/="))
@@ -701,7 +724,7 @@ static Op primary(Parser *p) {
   } else {
     Obj *name = id(p);
     if (is(p, "=>")) {
-      callee = function(p, NULL, true, name);
+      callee = function(p, start, NULL, true, name);
       value = TY_FUNCTION;
     } else {
       Symbol *binding = lookup_symbol(p, name);
@@ -824,7 +847,10 @@ static Op expr(Parser *p, int min) {
         } else
           emit_name(p, OP_LOAD, 0, target.literal);
       }
+      int before = p->code->count;
       expr(p, 2);
+      if (compound == OP_NOP && ref == OP_LOAD)
+        name_function(p, before, target.literal);
       if (compound != OP_NOP) {
         p->value = binary_type(compound, left, p->value);
         op(p, compound);
@@ -907,7 +933,9 @@ static void bindings(Parser *p, int kind, Obj *name) {
     if (kind == 2)
       predeclare(p, name);
     if (eat(p, "=")) {
+      int before = p->code->count;
       expr(p, 2);
+      name_function(p, before, name);
       check_type(p, type, p->value);
       if (infer)
         binding->inferred = p->value;
@@ -1056,6 +1084,7 @@ static void for_loop(Parser *p) {
 }
 static void statement(Parser *p) {
   enter(p);
+  const char *start = p->t.start;
   int kind = declaration(p);
   if (kind >= 0) {
     bindings(p, kind, id(p));
@@ -1067,7 +1096,7 @@ static void statement(Parser *p) {
     leave(p);
   } else if (eat(p, "function")) {
     Obj *name = id(p);
-    Signature sig = function(p, name, false, NULL);
+    Signature sig = function(p, start, name, false, NULL);
     bind_type(p, name, TY_ANY, false)->signature = sig;
     if (p->scope)
       define_name(p, 0, name);

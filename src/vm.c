@@ -30,18 +30,15 @@ static V closure(Ctx *c, Code *code, V env, V self) {
   fn.o->env = env;
   if (code->arrow)
     fn.o->self = self;
-  else {
+  else if (!code->method) {
     V proto = object(c, c->object_proto);
-    put(c, fn, "prototype", proto);
-    Prop *p = define(c, proto, "constructor");
+    install(c, proto, "constructor", fn);
+    Prop *p = define(c, fn, "prototype");
     if (p) {
-      p->value = fn;
-      p->hidden = true;
+      p->value = proto;
+      p->hidden = p->fixed = true;
     }
   }
-  put(c, fn, "length", num(code->argc));
-  if (code->name)
-    put(c, fn, "name", (V){.tag = STR, .o = code->name});
   return fn;
 }
 V call(Ctx *c, V fn, V self, int argc, V *args) {
@@ -260,6 +257,12 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     case OP_FIELD: {
       x = POP();
       Key key = value_key(c, POP());
+      if (n && key.bits && callable(x) && x.o->code && !x.o->code->name) {
+        change_function(c, x); // named by a computed key
+        a = key_string(c, key);
+        if (!c->failed)
+          own_key(x, c->name)->value = a;
+      }
       Prop *p = key.bits ? define_key(c, TOP, key) : NULL;
       if (p)
         p->value = x;
@@ -289,11 +292,13 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       V *argv = stack + sp;
       b = POP();
       if (in.op == OP_NEW) {
-        if (b.tag == OBJ && b.o->code && b.o->code->arrow) {
-          JS_ThrowTypeError(c, "arrow function is not a constructor");
+        Prop *own_proto = callable(b) ? own(c, b, "prototype") : NULL;
+        if (callable(b) && !b.o->host && !own_proto) {
+          JS_ThrowTypeError(c, "function is not a constructor");
           break;
         }
-        V p = get(c, b, "prototype");
+        V p = own_proto && !own_proto->accessor ? own_proto->value
+                                                : get(c, b, "prototype");
         a = object(c, p.tag == OBJ ? p : c->object_proto);
       } else
         a = POP();

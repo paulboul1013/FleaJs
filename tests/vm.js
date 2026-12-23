@@ -145,3 +145,31 @@ let boxed=new String("héy");
 check(boxed.length===3 && boxed[1]==="é" && Object.keys(boxed).join()==="0,1,2" && boxed.hasOwnProperty("length") && [].hasOwnProperty("length") && "ab".hasOwnProperty(1));
 check(Object("a").length===1 && typeof Object(1)==="object" && Object(1).valueOf()===1 && Object.create([1,2]).length===2 && Object.keys("ab").join()==="0,1");
 check((function(){ let r=0; for (const v of arguments) r+=v; return !Array.isArray(arguments) && arguments.length===2 && JSON.stringify(arguments)==='{"0":1,"1":2}' && r===3; })(1,2));
+// A function knows its name, length and text without storing them.
+let first=function(a,b){}, second=()=>1, third=(function(){}), fourth; fourth=function(){};
+let keyed={m(){}, "a b":function(){}, 5:()=>1, ["c"+"d"]:function(){}, own:function real(){}, same:third};
+check([first.name, second.name, third.name, fourth.name].join()==="first,second,third,fourth");
+check([keyed.m.name, keyed["a b"].name, keyed[5].name, keyed.cd.name, keyed.own.name, keyed.same.name].join()==="m,a b,5,cd,real,third");
+check((0,function(){}).name==="" && (true?()=>1:0).name==="" && Object.keys.name==="keys" && isNaN.name==="isNaN");
+check([first.length, Math.max.length, Object.keys.length, [].push.length, Function.prototype.length].join()==="2,2,1,1,0");
+check(Object.keys(first).length===0 && listed(first)==="" && first.hasOwnProperty("name") && first.hasOwnProperty("length") && first.hasOwnProperty("prototype"));
+check(refused([()=>{first.name="x";}, ()=>delete first.prototype, ()=>new keyed.m(), ()=>new Math.max(), ()=>({}) instanceof second])==="TypeError,TypeError,TypeError,TypeError,TypeError");
+Object.defineProperty(first, "name", {value:"other"}); check(first.name==="other" && first.length===2);
+check(delete first.length && first.length===0 && !first.hasOwnProperty("length") && keyed.m.prototype===undefined);
+check(String(function  foo ( a,b ) { return a; })==="function  foo ( a,b ) { return a; }" && String((a, b) => a /* c */ + b)==="(a, b) => a /* c */ + b");
+check(String({ m ( x ) { return "}"; } }.m)==='m ( x ) { return "}"; }' && String(check)===check.toString() && String(Math.max)==="function max() { [native code] }");
+check(typeof Function.prototype==="function" && Function.prototype()===undefined);
+let kindOf=Object.prototype.toString, kinds=[null,undefined,1,"",true,[],{},check,/a/,Error(),Math,JSON,new String("")];
+check(kinds.map(v=>kindOf.call(v).slice(8,-1)).join()==="Null,Undefined,Number,String,Boolean,Array,Object,Function,RegExp,Error,Math,JSON,String");
+check((function(){return kindOf.call(arguments);})()==="[object Arguments]" && [1,2].toString("-")==="1,2");
+// Errors hide what they carry, and objects convert by either method.
+let thrown; try { null.x; } catch(e) { thrown=e; }
+check(!thrown.hasOwnProperty("name") && Object.keys(thrown).length===0 && thrown.name==="TypeError" && JSON.stringify(thrown)==="{}");
+check(Error("x",{cause:3}).cause===3 && "cause" in Error("x",{cause:undefined}) && !("cause" in Error("x")) && TypeError.__proto__===Error);
+check(Error.prototype.toString.call({})==="Error" && Error.prototype.toString.call({name:"N",message:"M"})==="N: M");
+check(String({toString:()=>({}), valueOf:()=>4})==="4" && refused([()=>String({toString:()=>({}), valueOf:()=>({})}), ()=>String(Object.create(null))])==="TypeError,TypeError");
+// New arrays are filled whatever the prototype of arrays says.
+Object.defineProperty(Array.prototype, 0, {set:function(){throw "assigned";}, get:function(){return "inherited";}, configurable:true});
+check([1,2].slice(0)[0]===1 && [1].map(v=>v+1)[0]===2 && [3].filter(()=>true)[0]===3 && "a b".split(" ")[0]==="a" && JSON.parse("[4]")[0]===4 && Object.keys({k:1})[0]==="k");
+let given=[,1]; check(given[0]==="inherited" && refused([()=>{try{given[0]=1;}catch(e){if(e==="assigned")null.x;}}])==="TypeError");
+delete Array.prototype[0]; check(given[0]===undefined);

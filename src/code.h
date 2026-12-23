@@ -24,7 +24,7 @@ typedef enum {
   OP_GET,
   OP_SET,
   OP_DEL,   // SET pops base,key,value pushes value
-  OP_FIELD, // base,key,value -> base
+  OP_FIELD, // base,key,value -> base. i=1 names a new function by its key
   OP_PROTO, // base,value -> base
   OP_DUP,
   OP_DUP2,
@@ -95,7 +95,9 @@ struct Code {
   int count, cap;
   Obj *name, **params; // rooted
   int argc;
-  bool arrow, script;
+  bool arrow, script, method;
+  const char *source; // text of the function, kept in the strings of its owner
+  int length;
   void *strings;
 };
 extern const char *const op_text[]; // source text of OP_ADD to OP_VOID

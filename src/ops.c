@@ -51,6 +51,8 @@ static bool loose(Ctx *c, V a, V b) {
   return tonumber(c, a) == tonumber(c, b);
 }
 static V instance_of(Ctx *c, V a, V b) {
+  if (!callable(b))
+    return JS_ThrowTypeError(c, "invalid instanceof target");
   V p = get(c, b, "prototype");
   if (p.tag != OBJ)
     return JS_ThrowTypeError(c, "invalid instanceof target");
