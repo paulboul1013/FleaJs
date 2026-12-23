@@ -423,3 +423,14 @@ same([Rootless.set(), thrown(() => Rootless.prototype.set()), thrown(() => Rootl
 let part = "by", keyed = { [part + "Key"]: class { static seen = this.name; } };
 class Holder { static [part] = class { static seen = this.name; }; [part + "2"] = class { static seen = this.name; }; }
 same([keyed.byKey.seen, Holder.by.seen, new Holder().by2.seen].join(), "byKey,by,by2");
+
+// Every super() makes an object, also after one that failed.
+class Fussy { #once = 1; constructor(fail) { if (fail) { this.left = 1; throw fail; } } static read(o) { return o.#once; } }
+class Stubborn extends Fussy { constructor() { try { super("no"); } catch (e) { } super(); } }
+same([Fussy.read(new Stubborn()), Object.keys(new Stubborn()).length].join(), "1,0");
+// Built-ins that new did not call leave this alone.
+class Text extends String { set() { this.make = String; return this.make("other"); } }
+let text = new Text("me"), below = Object.create(Object.create(String.prototype));
+String.call(below, "abc");
+same([text.set(), text.toString(), text.length, below.length].join(), "other,me,2,0");
+same([thrown(() => new (class extends Array { length = 2; })()), thrown(() => new (class extends String { 0 = 1; })("ab")), new (class extends Array { size = 2; })().size].join(), "TypeError,TypeError,2");

@@ -420,12 +420,9 @@ FN(arr_string) {
   return callable(fn) ? call(c, fn, self, 0, NULL) : obj_string(c, self, n, a);
 }
 
-// Finish what new makes, for a subclass too. Without new there is only v.
+// Finish what new makes. Without new there is only v.
 static V box(V self, V proto, V v) {
-  V above = self.tag == OBJ ? self.o->proto : JS_NULL;
-  while (above.tag == OBJ && above.o != proto.o)
-    above = above.o->proto;
-  if (above.tag == OBJ) {
+  if (self.tag == OBJ && equal(self.o->proto, proto)) {
     self.o->self = v;
     self.o->kind = BOX_OBJECT;
     return self;

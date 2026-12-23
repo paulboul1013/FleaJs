@@ -226,17 +226,20 @@ static void set_fields(Ctx *c, V class, V self) {
 V construct(Ctx *c, V fn, V self, int argc, V *args) {
   if (fn.o->code && fn.o->code->role == CLASS)
     set_fields(c, fn, self);
+  if (c->failed)
+    return JS_EXCEPTION;
+  // What is built in only knows its own prototype, not that of a subclass.
+  V proto = self.o->proto;
+  Prop *known = fn.o->native && !fn.o->host ? own(c, fn, "prototype") : NULL;
+  bool subclass = known && !equal(known->value, proto);
+  if (subclass)
+    self.o->proto = known->value;
   V x = invoke(c, fn, self, argc, args, true);
-  if (x.tag != OBJ)
-    return c->failed ? JS_EXCEPTION : self;
-  // What is built in does not know that it makes an object of a subclass.
-  if (fn.o->native && !fn.o->host &&
-      !equal(own(c, fn, "prototype")->value, self.o->proto)) {
-    if (fn.o->native == object_new)
-      return self;
-    x.o->proto = self.o->proto;
-  }
-  return x;
+  if (x.tag != OBJ || (subclass && fn.o->native == object_new))
+    x = self;
+  if (subclass)
+    self.o->proto = x.o->proto = proto;
+  return c->failed ? JS_EXCEPTION : x;
 }
 static bool constructs(Ctx *c, V fn) {
   if (!callable(fn))
@@ -322,13 +325,15 @@ static V make_class(Ctx *c, Code *code, V env, V *extended) {
   return class;
 }
 // In the constructor of a subclass, this is a variable. Until super() has run,
-// it is unset and holds the new object. Its setter is the class.
+// it is unset and holds a new object, which is read-only once the parent had
+// it: another try makes another. Its setter is the class.
 static V call_super(Ctx *c, V env, int argc, V *args, V *list) {
   Prop *this = variable(c, env, c->self);
   V parent = this->set.o->proto;
   if (!constructs(c, parent))
     return JS_ThrowTypeError(c, "super is not a constructor");
-  V made = is_unset(this) ? this->value : object(c, this->value.o->proto);
+  V made = this->readonly ? object(c, this->value.o->proto) : this->value;
+  this->readonly = true;
   made = list ? apply(c, construct, parent, made, *list)
               : construct(c, parent, made, argc, args);
   if (c->failed)
@@ -354,10 +359,13 @@ static void make_private_names(Ctx *c, V env, Obj **names) {
 static Prop *define_member(Ctx *c, V v, Key key) {
   if (c->failed || !key.bits)
     return NULL;
-  if (callable(v) && has_own_key(c, v, key) && !own_key(v, key))
+  bool fixed = has_own_key(c, v, key) && !own_key(v, key);
+  if (fixed && callable(v)) {
     change_function(c, v);
-  Prop *p = define_key(c, v, key);
-  if (!p || !p->fixed)
+    fixed = false;
+  }
+  Prop *p = fixed ? NULL : define_key(c, v, key);
+  if (p ? !p->fixed : !fixed)
     return p;
   JS_ThrowTypeError(c, "cannot redefine '%s'",
                     key_chars(key, (char[KEY_CHARS]){0}));
