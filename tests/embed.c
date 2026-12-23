@@ -280,6 +280,11 @@ int main(void) {
       "class A { constructor = 1 }",
       "class A { a = arguments }",
       "class A extends Object { a = () => super() }",
+      "class A { static prototype() {} }",
+      "class A { static constructor = 1 }",
+      "class A { static { return; } }",
+      "class A { static { arguments; } }",
+      "for (;;) { class A { static { break; } } }",
       "({a: () => super.x});",
       "({a: function() { super.x; }});",
   };

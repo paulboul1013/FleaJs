@@ -347,3 +347,24 @@ class Later extends Early {
 }
 let fresh = new Later();
 same([fresh.seen, fresh.replaced, fresh.last, fresh.again(), fresh.shout(), fresh.Kind.name, noted()].join(), ",1,early,early,later,Kind,");
+
+// Static members belong to the class itself, and to those that extend it.
+class Registry {
+  static size = 0; static first = this.size + 1; static self = () => this
+  static add(item) { this.size++; return super.toString === Function.prototype.toString && item; }
+  static get full() { return this.size > 1; }
+  static { var local = "block"; this.label = `${local} ${this.first}`; }
+  static { this.label += "s"; for (const x of [1, 2]) if (x > 1) break; else this.last = x; }
+  static [note("key")] = note("set"); static static = "static"; static;
+  size = "own"
+}
+class Special extends Registry {
+  static add(item) { return super.add(item) + "!"; }
+  static name = "Renamed"; static twice = super.label + super.label;
+}
+same([Registry.add("a"), Special.add("b"), Registry.size, Special.size, Registry.full, Special.full].join(), "a,b!,1,2,false,true");
+same([Registry.first, Registry.self() === Registry, Registry.label, Registry.last, Registry.static, Special.twice, typeof local, noted()].join(), "1,true,block 1s,1,static,block 1sblock 1s,undefined,key,set");
+same([Special.name, new Special().size, Object.keys(new Registry()), Object.keys(Special), "add" in new Special()].join(), "Renamed,own,static,size,name,twice,size,false");
+let Unnamed = class { static known = this.name; }, Method = class { static name() { return "method"; } };
+same([Unnamed.known, Method.name()].join(), "Unnamed,method");
+same(thrown(() => class { static ["proto" + "type"] = 1; }), "TypeError");

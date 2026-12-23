@@ -35,8 +35,8 @@ typedef enum {
                // i=1 pops what it extends first
   OP_INIT,     // class,prototype -> class,prototype. Each new object goes
                // through fn, which sets its fields
-  OP_MEMBER,   // base,key,value -> base. Add to a prototype, or to an object if
-               // it is a field. i=flags
+  OP_MEMBER,   // base,key,value -> base. Add to a prototype, the class below
+               // it, or an object that gets a field. i=flags
   OP_HOME,     // function -> function, which finds super above the object that
                // is i below it on the stack
   OP_SUPER,    // args... -> this. Construct what the class extends. i as in NEW
@@ -109,7 +109,8 @@ enum {
   GETTER = 1,
   SETTER = 2,
   FIELD = 4,
-  NAMED = 8 // the field holds a new function, which takes the name of its key
+  NAMED = 8, // the field holds a new function, which takes the name of its key
+  STATIC = 16
 };
 // How GET, SET, DEL and METHOD, with i, and UPDATE, with n, look for a key.
 enum { ABOVE = 1 }; // where super does, for the base this
@@ -117,7 +118,8 @@ typedef enum {
   FUNCTION,
   CLASS, // the constructor of one, which only new can call
   SUBCLASS,
-  METHOD, // cannot be called by new, like an arrow function
+  METHOD, // cannot be called by new, like those that follow
+  BLOCK,  // of static statements in a class
   ARROW
 } Role;
 typedef struct {

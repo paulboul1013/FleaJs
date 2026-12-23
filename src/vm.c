@@ -316,7 +316,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       Prop *p = define_key(c, env, c->home);
       if (p)
         p->value =
-            code->role == METHOD ? fn.o->self : own(c, fn, "prototype")->value;
+            code->role < METHOD ? own(c, fn, "prototype")->value : fn.o->self;
     }
     if (code->role == SUBCLASS) {
       Prop *p = define_key(c, env, c->self);
@@ -533,7 +533,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       Key key = value_key(c, POP());
       if (!(n & FIELD) || n & NAMED)
         name_closure(c, x, n & GETTER ? "get " : n & SETTER ? "set " : "", key);
-      Prop *p = define_member(c, TOP, key);
+      Prop *p = define_member(c, n & STATIC ? stack[sp - 2] : TOP, key);
       if (!p)
         break;
       if (n & (GETTER | SETTER))

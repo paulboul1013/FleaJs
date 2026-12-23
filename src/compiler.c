@@ -801,10 +801,10 @@ static Signature function(Parser *p, const char *start, Obj *name, Role role,
   f->name = name ? hold(name) : NULL;
   Outer outer = open_code(p, f);
   Symbol *recursive = name ? bind_type(p, name, TY_ANY, OWN_NAME) : NULL;
-  if (!single)
+  if (!single && role != BLOCK)
     expect(p, "(");
   int closures = p->functions;
-  if (single || !eat(p, ")")) {
+  if (role != BLOCK && (single || !eat(p, ")"))) {
     int cap = 4;
     f->params = resize(p, NULL, sizeof(Obj *) * cap);
     // Leading names are bound on entry. From the first parameter that needs
@@ -1049,7 +1049,7 @@ static bool modifier(Parser *p, const char *word) {
   Token at = p->t;
   if (!eat(p, word))
     return false;
-  if (p->t.kind != PUNCT || is(p, "["))
+  if (p->t.kind != PUNCT || is(p, "[") || is(p, "{"))
     return true;
   p->t = at;
   return false;
@@ -1057,9 +1057,15 @@ static bool modifier(Parser *p, const char *word) {
 static int access(Parser *p) {
   return modifier(p, "get") ? GETTER : modifier(p, "set") ? SETTER : 0;
 }
-// Compile a method for the key on the stack, or the given kind of accessor.
+// The function on top finds super above the object that is i below it.
+static void find_home(Parser *p, int i) {
+  if (last(p)->fn->needs_home)
+    emit(p, OP_HOME, i, NULL);
+}
+// Compile a method for the key on the stack, or an accessor, as the flags say.
 // Report whether it still needs a name.
-static bool method(Parser *p, const char *start, int access, bool constant) {
+static bool method(Parser *p, const char *start, int flags, bool constant) {
+  int access = flags & (GETTER | SETTER);
   Ins *key = last(p);
   Obj *name = constant ? key->literal : NULL;
   if (constant && access) {
@@ -1073,10 +1079,8 @@ static bool method(Parser *p, const char *start, int access, bool constant) {
   if (access && (sig.count != (access == SETTER) || sig.rest))
     error(p, access == SETTER ? "a setter takes one parameter"
                               : "a getter takes no parameters");
-  Code *f = last(p)->fn;
-  f->name = name ? hold(name) : NULL;
-  if (f->needs_home)
-    emit(p, OP_HOME, 2, NULL);
+  last(p)->fn->name = name ? hold(name) : NULL;
+  find_home(p, flags & STATIC ? 3 : 2);
   return !name;
 }
 static void property(Parser *p) {
@@ -1134,9 +1138,26 @@ static void collection(Parser *p, bool arr) {
     }
   }
 }
-// Compile a field with the key on the stack. All those of a class share one
-// function, that of the given instruction.
-static void field(Parser *p, int init, bool constant) {
+// The instructions of a class that hold its functions. Those for its fields
+// come with the first field.
+typedef struct {
+  int class, init, statics;
+} Class;
+// Go on with the function that sets the fields. It has their object on the
+// stack.
+static Outer open_fields(Parser *p, const Class *k, bool fixed) {
+  Ins *in = &p->code->ins[fixed ? k->statics : k->init];
+  if (!in->fn) {
+    in->fn = new_code(p, METHOD);
+    in->op = fixed ? OP_FN : OP_INIT;
+  }
+  Outer outer = open_code(p, in->fn);
+  if (!p->code->count)
+    op(p, OP_THIS);
+  return outer;
+}
+// Compile a field with the key on the stack.
+static void field(Parser *p, const Class *k, bool fixed, bool constant) {
   Obj *key = constant ? last(p)->literal : NULL;
   if (!constant) { // find the key now and keep it as a variable
     char text[16];
@@ -1145,25 +1166,18 @@ static void field(Parser *p, int init, bool constant) {
     op(p, OP_TEXT);
     define_name(p, CONST, key);
   }
-  if (!p->code->ins[init].fn) {
-    p->code->ins[init].fn = new_code(p, METHOD);
-    p->code->ins[init].op = OP_INIT;
-  }
-  Code *f = p->code->ins[init].fn;
-  Outer outer = open_code(p, f);
-  if (!f->count)
-    op(p, OP_THIS);
+  Outer outer = open_fields(p, k, fixed);
   if (constant) {
     op(p, OP_NOP);
     *last(p) = outer.code->ins[--outer.code->count];
   } else
     emit_name(p, OP_LOAD, 0, key);
-  int before = f->count;
+  int before = p->code->count;
   if (eat(p, "="))
     expr(p, 2);
   else
     op(p, OP_UNDEF);
-  if (f->needs_arguments)
+  if (p->code->needs_arguments)
     error(p, "arguments in the field of a class");
   if (constant && key)
     name_function(p, before, key);
@@ -1171,28 +1185,47 @@ static void field(Parser *p, int init, bool constant) {
   close_code(p, &outer);
   semi(p);
 }
-// Compile a member of the class whose OP_CLASS is given.
-static void member(Parser *p, int class) {
+static void static_block(Parser *p, const Class *k) {
+  Outer outer = open_fields(p, k, true);
+  op(p, OP_DUP);
+  function(p, p->t.start, NULL, BLOCK, NULL);
+  if (last(p)->fn->needs_arguments)
+    error(p, "arguments in the static block of a class");
+  find_home(p, 1);
+  op(p, OP_CALL);
+  op(p, OP_POP);
+  close_code(p, &outer);
+}
+static void member(Parser *p, const Class *k) {
+  bool fixed = modifier(p, "static");
+  if (fixed && is(p, "{")) {
+    static_block(p, k);
+    return;
+  }
   Token at = p->t;
   int kind = access(p);
   bool constant, computed = is(p, "[");
   property_key(p, &constant);
   Obj *name = constant && !computed ? last(p)->literal : NULL;
   bool field_only = !kind && !is(p, "(");
-  if (name && !strcmp(name->str, "constructor")) {
+  if (fixed && name && !strcmp(name->str, "prototype"))
+    error(p, "a class has its own prototype");
+  if (name && !strcmp(name->str, "constructor") && (!fixed || field_only)) {
     if (kind || field_only)
       error(p, "a constructor is no accessor or field");
-    if (p->code->ins[class].fn)
+    if (p->code->ins[k->class].fn)
       error(p, "a class has only one constructor");
     take(p);
-    function(p, at.start, NULL, p->code->ins[class].i ? SUBCLASS : CLASS, NULL);
-    p->code->ins[class].fn = take(p).fn;
+    Role role = p->code->ins[k->class].i ? SUBCLASS : CLASS;
+    function(p, at.start, NULL, role, NULL);
+    p->code->ins[k->class].fn = take(p).fn;
     return;
   }
   if (field_only) {
-    field(p, class + 1, constant);
+    field(p, k, fixed, constant);
     return;
   }
+  kind |= fixed ? STATIC : 0;
   method(p, at.start, kind, constant);
   emit(p, OP_MEMBER, kind, NULL);
 }
@@ -1216,30 +1249,42 @@ static void class(Parser *p, const char *start, Obj *name) {
   scope(p);
   if (name)
     bind_type(p, name, TY_ANY, CONST)->unset = true;
+  Class k = {.statics = op(p, OP_NOP)};
   bool subclass = eat(p, "extends");
   if (subclass)
     expr(p, 15);
-  int class = emit(p, OP_CLASS, subclass, NULL);
-  int init = op(p, OP_NOP); // until there is a field
+  k.class = emit(p, OP_CLASS, subclass, NULL);
+  k.init = op(p, OP_NOP);
   expect(p, "{");
   while (!eat(p, "}"))
     if (!eat(p, ";"))
-      member(p, class);
-  if (!p->code->ins[class].fn)
-    p->code->ins[class].fn = default_constructor(p, subclass);
-  Code *f = p->code->ins[class].fn;
+      member(p, &k);
+  if (!p->code->ins[k.class].fn)
+    p->code->ins[k.class].fn = default_constructor(p, subclass);
+  Code *f = p->code->ins[k.class].fn;
   f->source = start;
   f->length = (int)(p->t.previous - start);
-  if (p->code->ins[init].fn) {
-    Outer outer = open_code(p, p->code->ins[init].fn);
-    hoist_declarations(p, 0);
-    close_code(p, &outer);
-  }
+  Code *fields[] = {p->code->ins[k.init].fn, p->code->ins[k.statics].fn};
+  for (int i = 0; i < 2; i++)
+    if (fields[i]) {
+      Outer outer = open_code(p, fields[i]);
+      hoist_declarations(p, 0);
+      close_code(p, &outer);
+    }
   op(p, OP_POP);
   if (name) {
     f->name = hold(name);
     p->code->ins[p->scope - 1].op = OP_ENTER;
     emit_name(p, OP_DEF, CONST, name);
+  }
+  if (fields[1]) { // call it with the class, which stays on the stack
+    op(p, OP_SWAP);
+    if (fields[1]->needs_home)
+      emit(p, OP_HOME, 1, NULL);
+    op(p, OP_DUP2);
+    op(p, OP_CALL);
+    op(p, OP_POP);
+    op(p, OP_POP);
   }
   leave(p);
   p->depth--;
@@ -2287,7 +2332,7 @@ static void statement(Parser *p) {
   } else if (eat(p, "switch"))
     switch_statement(p);
   else if (eat(p, "return")) {
-    if (p->code->script)
+    if (p->code->script || p->code->role == BLOCK)
       error(p, "return outside function");
     p->returned = true;
     p->value = TY_UNDEFINED;
