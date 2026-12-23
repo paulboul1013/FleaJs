@@ -288,13 +288,50 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       PUSH(in.op == OP_NEW && x.tag != OBJ ? a : x);
       break;
     }
-    case OP_BINARY:
+// Two numbers mean the same in both modes. Leave every other pair to binary.
+#define NUMERIC(op, result)                                                    \
+  case op:                                                                     \
+    a = stack[sp - 2];                                                         \
+    b = TOP;                                                                   \
+    if (a.tag != NUM || b.tag != NUM)                                          \
+      goto generic;                                                            \
+    sp--;                                                                      \
+    TOP = result;                                                              \
+    break
+      NUMERIC(OP_ADD, num(a.n + b.n));
+      NUMERIC(OP_SUB, num(a.n - b.n));
+      NUMERIC(OP_MUL, num(a.n * b.n));
+      NUMERIC(OP_DIV, num(a.n / b.n));
+      NUMERIC(OP_LT, boolean(a.n < b.n));
+      NUMERIC(OP_GT, boolean(a.n > b.n));
+      NUMERIC(OP_LE, boolean(a.n <= b.n));
+      NUMERIC(OP_GE, boolean(a.n >= b.n));
+      NUMERIC(OP_EQ, boolean(a.n == b.n));
+      NUMERIC(OP_NE, boolean(a.n != b.n));
+      NUMERIC(OP_SAME, boolean(a.n == b.n));
+      NUMERIC(OP_NOT_SAME, boolean(a.n != b.n));
+    generic:
+    case OP_MOD:
+    case OP_POW:
+    case OP_AND:
+    case OP_OR:
+    case OP_XOR:
+    case OP_SHL:
+    case OP_SHR:
+    case OP_USHR:
+    case OP_INSTANCEOF:
+    case OP_IN:
       b = POP();
       a = POP();
-      PUSH(binary(c, in.s, a, b, in.line));
+      PUSH(binary(c, in.op, a, b, in.line));
       break;
-    case OP_UNARY:
-      TOP = unary(c, in.s, TOP, in.line);
+    case OP_PLUS:
+    case OP_NEG:
+    case OP_BITNOT:
+    case OP_NOT:
+    case OP_TYPEOF:
+    case OP_VOID:
+      TOP = unary(c, in.op, TOP, in.line);
       break;
     case OP_JUMP:
       pc = n;
@@ -354,7 +391,9 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
           break;
         key = k.o->str;
       }
-      b = unary(c, "+", get(c, a, key), in.line);
+      b = get(c, a, key);
+      if (b.tag != NUM)
+        b = unary(c, OP_PLUS, b, in.line);
       if (b.tag != NUM)
         break;
       x = num(b.n + (n > 0 ? 1 : -1));

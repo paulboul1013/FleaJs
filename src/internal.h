@@ -71,8 +71,6 @@ void *mem(Ctx *, void *,
 V root(V);
 int del(Ctx *, V, const char *);
 V fail(Ctx *, const char *, const char *, ...);
-V unary(Ctx *, const char *, V, int);
-V binary(Ctx *, const char *, V, V, int);
 V run(Ctx *, Code *, V, V, V, int, V *);
 struct JSRuntime {
   size_t used, limit, stack;

@@ -197,6 +197,15 @@ static char *take(Parser *p) {
   advance(p);
   return s;
 }
+// Unary and binary operators share spellings, so the caller picks a range.
+static Op operator(Parser *p, size_t len, Op first, Op final) {
+  for (Op o = first; o <= final; o++) {
+    const char *s = op_text[o - OP_ADD];
+    if (*s == *p->t.start && strlen(s) == len && !memcmp(p->t.start, s, len))
+      return o;
+  }
+  return OP_NOP;
+}
 static char *id(Parser *p) {
   if (p->t.kind != ID)
     error(p, "expected identifier");
@@ -584,24 +593,25 @@ static Op primary(Parser *p) {
     emit(p, OP_UPDATE, delta, ins.s);
     return ref;
   }
-  if (is(p, "!") || is(p, "~") || is(p, "+") || is(p, "-") || is(p, "typeof") ||
-      is(p, "void") || is(p, "delete")) {
-    char *s = take(p);
-    Op operand = expr(p, 15);
-    if (!strcmp(s, "delete")) {
-      if (operand != OP_GET)
-        error(p, "delete requires property");
-      last(p)->op = OP_DEL;
-    } else {
-      if (!strcmp(s, "typeof") && operand == OP_LOAD)
-        last(p)->i = 1;
-      emit(p, OP_UNARY, 0, s);
-    }
+  if (eat(p, "delete")) {
+    if (expr(p, 15) != OP_GET)
+      error(p, "delete requires property");
+    last(p)->op = OP_DEL;
     p->callee = (Signature){0};
-    p->value = !strcmp(s, "typeof")                      ? TY_STRING
-               : !strcmp(s, "void")                      ? TY_UNDEFINED
-               : !strcmp(s, "!") || !strcmp(s, "delete") ? TY_BOOLEAN
-                                                         : TY_NUMBER;
+    p->value = TY_BOOLEAN;
+    return ref;
+  }
+  Op prefix = operator(p, p->t.next - p->t.start, OP_PLUS, OP_VOID);
+  if (prefix != OP_NOP) {
+    advance(p);
+    if (expr(p, 15) == OP_LOAD && prefix == OP_TYPEOF)
+      last(p)->i = 1;
+    op(p, prefix);
+    p->callee = (Signature){0};
+    p->value = prefix == OP_TYPEOF ? TY_STRING
+               : prefix == OP_VOID ? TY_UNDEFINED
+               : prefix == OP_NOT  ? TY_BOOLEAN
+                                   : TY_NUMBER;
     return ref;
   }
   bool construct = eat(p, "new");
@@ -734,13 +744,10 @@ static int precedence(Parser *p) {
     }
   return 0;
 }
-static Type binary_type(const char *op, Type a, Type b) {
-  if (strchr("!=<>", *op) || !strcmp(op, "in") || !strcmp(op, "instanceof")) {
-    if (!strcmp(op, "<<") || !strcmp(op, ">>") || !strcmp(op, ">>>"))
-      return TY_NUMBER;
+static Type binary_type(Op op, Type a, Type b) {
+  if (op >= OP_LT && op <= OP_IN)
     return TY_BOOLEAN;
-  }
-  if (!strcmp(op, "+")) {
+  if (op == OP_ADD) {
     if (a == TY_STRING || b == TY_STRING)
       return TY_STRING;
     if (!a || !b || a == TY_OBJECT || b == TY_OBJECT)
@@ -763,9 +770,10 @@ static Op expr(Parser *p, int min) {
       expr(p, 2);
     } else if (prec == 2) {
       Ins target = reference(p, ref);
-      char *s = take(p);
-      bool compound = s[1] != 0;
-      if (compound) {
+      size_t len = p->t.next - p->t.start;
+      Op compound = operator(p, len - 1, OP_ADD, OP_USHR);
+      advance(p);
+      if (compound != OP_NOP) {
         if (ref == OP_GET) {
           op(p, OP_DUP2);
           op(p, OP_GET);
@@ -773,10 +781,9 @@ static Op expr(Parser *p, int min) {
           emit(p, OP_LOAD, 0, target.s);
       }
       expr(p, 2);
-      if (compound) {
-        s[strlen(s) - 1] = 0;
-        p->value = binary_type(s, left, p->value);
-        emit(p, OP_BINARY, 0, s);
+      if (compound != OP_NOP) {
+        p->value = binary_type(compound, left, p->value);
+        op(p, compound);
       }
       check_type(p, write_type(p, target), p->value);
       emit(p, ref == OP_GET ? OP_SET : OP_STORE, 0, target.s);
@@ -804,10 +811,11 @@ static Op expr(Parser *p, int min) {
         p->value = TY_ANY;
       patch(p, end);
     } else {
-      char *s = take(p);
+      Op infix = operator(p, p->t.next - p->t.start, OP_ADD, OP_IN);
+      advance(p);
       expr(p, prec + (prec != 14));
-      p->value = binary_type(s, left, p->value);
-      emit(p, OP_BINARY, 0, s);
+      p->value = binary_type(infix, left, p->value);
+      op(p, infix);
     }
     ref = OP_POP;
     p->callee = (Signature){0};
@@ -925,7 +933,7 @@ static void for_each(Parser *p, int kind, char *name, bool values) {
   emit(p, OP_LOAD, 0, "#items");
   text(p, "length");
   op(p, OP_GET);
-  emit(p, OP_BINARY, 0, "<");
+  op(p, OP_LT);
   int done = op(p, OP_JF);
   emit(p, OP_LOAD, 0, "#items");
   emit(p, OP_UPDATE, 2, "#index");

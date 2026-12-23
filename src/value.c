@@ -357,7 +357,10 @@ bool equal(V a, V b) {
   case OBJ:
     return a.o == b.o;
   case STR:
-    return string_compare(a, b) == 0;
+    // Equal strings may still differ in bytes, as surrogate halves can.
+    return a.o == b.o ||
+           (a.o->len == b.o->len && !memcmp(a.o->str, b.o->str, a.o->len)) ||
+           string_compare(a, b) == 0;
   default:
     return true;
   }

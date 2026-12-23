@@ -31,8 +31,35 @@ typedef enum {
   OP_METHOD, // base,key -> base,fn
   OP_CALL,
   OP_NEW, // self,fn,args... (NEW only fn,args...)
-  OP_BINARY,
-  OP_UNARY, // operator in s
+  // Binary operators, then unary ones, in the order of op_text.
+  OP_ADD,
+  OP_SUB,
+  OP_MUL,
+  OP_DIV,
+  OP_MOD,
+  OP_POW,
+  OP_AND,
+  OP_OR,
+  OP_XOR,
+  OP_SHL,
+  OP_SHR,
+  OP_USHR,
+  OP_LT,
+  OP_GT,
+  OP_LE,
+  OP_GE,
+  OP_EQ,
+  OP_NE,
+  OP_SAME,
+  OP_NOT_SAME,
+  OP_INSTANCEOF,
+  OP_IN,
+  OP_PLUS,
+  OP_NEG,
+  OP_BITNOT,
+  OP_NOT,
+  OP_TYPEOF,
+  OP_VOID,
   OP_JUMP,
   OP_JF,
   OP_JT, // absolute i, conditional pops
@@ -67,4 +94,7 @@ struct Code {
   bool arrow, script;
   void *strings;
 };
+extern const char *const op_text[]; // source text of OP_ADD to OP_VOID
+V unary(Ctx *, Op, V, int);
+V binary(Ctx *, Op, V, V, int);
 #endif

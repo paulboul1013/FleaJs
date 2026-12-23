@@ -1,4 +1,4 @@
-#include "internal.h"
+#include "code.h"
 #include <math.h>
 #include <string.h>
 
@@ -10,23 +10,28 @@ static const char *type(V v) {
   return types[v.tag];
 }
 static int32_t integer(double x) {
+  if (x >= INT32_MIN && x <= INT32_MAX)
+    return (int32_t)x;
   if (!isfinite(x))
     return 0;
   return (int32_t)(uint32_t)(int64_t)fmod(trunc(x), 4294967296.);
 }
-#define IS(s) (!strcmp(op, s))
-V unary(Ctx *c, const char *op, V x, int line) {
-  if (IS("typeof"))
+const char *const op_text[] = {
+    "+",          "-",   "*", "/", "%",  "**", "&",      "|",   "^",   "<<",
+    ">>",         ">>>", "<", ">", "<=", ">=", "==",     "!=",  "===", "!==",
+    "instanceof", "in",  "+", "-", "~",  "!",  "typeof", "void"};
+V unary(Ctx *c, Op op, V x, int line) {
+  if (op == OP_TYPEOF)
     return str(c, type(x));
-  if (IS("void"))
+  if (op == OP_VOID)
     return JS_UNDEFINED;
-  if (IS("!"))
+  if (op == OP_NOT)
     return boolean(!truth(x));
   if (!c->compat && x.tag != NUM)
     return JS_ThrowTypeError(c, "line %d: %s expects a number, got %s", line,
-                             op, type(x));
+                             op_text[op - OP_ADD], type(x));
   double n = tonumber(c, x);
-  return num(IS("~") ? ~integer(n) : IS("-") ? -n : n);
+  return num(op == OP_BITNOT ? ~integer(n) : op == OP_NEG ? -n : n);
 }
 static bool loose(Ctx *c, V a, V b) {
   if (a.tag == b.tag)
@@ -41,52 +46,66 @@ static bool loose(Ctx *c, V a, V b) {
     return equal(a, b);
   return tonumber(c, a) == tonumber(c, b);
 }
-V binary(Ctx *c, const char *op, V a, V b, int line) {
-  if (IS("===") || IS("!==") || IS("==") || IS("!=")) {
-    bool same = c->compat && strlen(op) == 2 ? loose(c, a, b) : equal(a, b);
-    return boolean(same != (*op == '!'));
+static V instance_of(Ctx *c, V a, V b) {
+  V p = get(c, b, "prototype");
+  if (p.tag != OBJ)
+    return JS_ThrowTypeError(c, "invalid instanceof target");
+  for (int i = 0; i < 512 && a.tag == OBJ; i++) {
+    a = a.o->proto;
+    if (equal(a, p))
+      return boolean(true);
   }
-  if (IS("instanceof")) {
-    V p = get(c, b, "prototype");
-    if (p.tag != OBJ)
-      return JS_ThrowTypeError(c, "invalid instanceof target");
-    for (int i = 0; i < 512 && a.tag == OBJ; i++) {
-      a = a.o->proto;
-      if (equal(a, p))
-        return boolean(true);
-    }
-    return boolean(false);
+  return boolean(false);
+}
+static V has(Ctx *c, V a, V b) {
+  if (b.tag != OBJ)
+    return JS_ThrowTypeError(c, "invalid in target");
+  V key = property_key(c, a);
+  return boolean(key.tag == STR &&
+                 (lookup(c, b, key.o->str) ||
+                  (b.o->array && !strcmp(key.o->str, "length"))));
+}
+static V concat(Ctx *c, V a, V b) {
+  a = tostring(c, a);
+  b = tostring(c, b);
+  if (a.tag != STR || b.tag != STR)
+    return JS_EXCEPTION;
+  if (a.o->len > SIZE_MAX - b.o->len)
+    return JS_ThrowOutOfMemory(c);
+  V v = string(c, NULL, a.o->len + b.o->len);
+  if (v.tag == STR) {
+    memcpy(v.o->str, a.o->str, a.o->len);
+    memcpy(v.o->str + a.o->len, b.o->str, b.o->len);
   }
-  if (IS("in")) {
-    if (b.tag != OBJ)
-      return JS_ThrowTypeError(c, "invalid in target");
-    V key = property_key(c, a);
-    return boolean(key.tag == STR &&
-                   (lookup(c, b, key.o->str) ||
-                    (b.o->array && !strcmp(key.o->str, "length"))));
+  return v;
+}
+V binary(Ctx *c, Op op, V a, V b, int line) {
+  switch (op) {
+  case OP_EQ:
+    return boolean(c->compat ? loose(c, a, b) : equal(a, b));
+  case OP_NE:
+    return boolean(!(c->compat ? loose(c, a, b) : equal(a, b)));
+  case OP_SAME:
+    return boolean(equal(a, b));
+  case OP_NOT_SAME:
+    return boolean(!equal(a, b));
+  case OP_INSTANCEOF:
+    return instance_of(c, a, b);
+  case OP_IN:
+    return has(c, a, b);
+  default:
+    break;
   }
-  bool order = IS("<") || IS(">") || IS("<=") || IS(">=");
-  if (c->compat && (IS("+") || order)) {
+  bool order = op >= OP_LT && op <= OP_GE;
+  if (c->compat && (op == OP_ADD || order)) {
     if (a.tag == OBJ)
       a = primitive(c, a);
     if (b.tag == OBJ)
       b = primitive(c, b);
   }
-  if (IS("+") && ((a.tag == STR && b.tag == STR) ||
-                  (c->compat && (a.tag == STR || b.tag == STR)))) {
-    a = tostring(c, a);
-    b = tostring(c, b);
-    if (a.tag != STR || b.tag != STR)
-      return JS_EXCEPTION;
-    if (a.o->len > SIZE_MAX - b.o->len)
-      return JS_ThrowOutOfMemory(c);
-    V v = string(c, NULL, a.o->len + b.o->len);
-    if (v.tag == STR) {
-      memcpy(v.o->str, a.o->str, a.o->len);
-      memcpy(v.o->str + a.o->len, b.o->str, b.o->len);
-    }
-    return v;
-  }
+  if (op == OP_ADD && ((a.tag == STR && b.tag == STR) ||
+                       (c->compat && (a.tag == STR || b.tag == STR))))
+    return concat(c, a, b);
   double x, y;
   if (order && a.tag == STR && b.tag == STR) {
     x = string_compare(a, b);
@@ -94,42 +113,49 @@ V binary(Ctx *c, const char *op, V a, V b, int line) {
   } else {
     if (!c->compat && (a.tag != NUM || b.tag != NUM))
       return JS_ThrowTypeError(c, "line %d: cannot apply %s to %s and %s", line,
-                               op, type(a), type(b));
+                               op_text[op - OP_ADD], type(a), type(b));
     x = tonumber(c, a);
     y = tonumber(c, b);
   }
-  if (IS("+"))
+  switch (op) {
+  case OP_ADD:
     return num(x + y);
-  if (IS("-"))
+  case OP_SUB:
     return num(x - y);
-  if (IS("*"))
+  case OP_MUL:
     return num(x * y);
-  if (IS("/"))
+  case OP_DIV:
     return num(x / y);
-  if (IS("%"))
+  case OP_MOD:
     return num(fmod(x, y));
-  if (IS("**"))
+  case OP_POW:
     return num(pow(x, y));
-  if (IS("<"))
+  case OP_LT:
     return boolean(x < y);
-  if (IS(">"))
+  case OP_GT:
     return boolean(x > y);
-  if (IS("<="))
+  case OP_LE:
     return boolean(x <= y);
-  if (IS(">="))
+  case OP_GE:
     return boolean(x >= y);
+  default:
+    break;
+  }
   int32_t i = integer(x), j = integer(y);
-  if (IS("&"))
+  switch (op) {
+  case OP_AND:
     return num(i & j);
-  if (IS("|"))
+  case OP_OR:
     return num(i | j);
-  if (IS("^"))
+  case OP_XOR:
     return num(i ^ j);
-  if (IS("<<"))
+  case OP_SHL:
     return num((int32_t)((uint32_t)i << (j & 31)));
-  if (IS(">>"))
+  case OP_SHR:
     return num(i >> (j & 31));
-  if (IS(">>>"))
+  case OP_USHR:
     return num((uint32_t)i >> (j & 31));
-  return JS_ThrowInternalError(c, "unknown operator %s", op);
+  default:
+    return JS_ThrowInternalError(c, "unknown operator %d", op);
+  }
 }
