@@ -369,7 +369,8 @@ static void check_repeated(Parser *p, Obj *name, int kind) {
       allowed = s->position < p->scope;
     else
       allowed = s->scope != p->scope || (kind == PARAM && s->kind == PARAM) ||
-                (kind == BLOCK_FUNCTION && s->kind == kind && p->c->compat);
+                (kind == BLOCK_FUNCTION && s->kind == kind && p->c->compat &&
+                 !p->strict);
     if (!allowed)
       repeated(p, name);
     if (var || (kind != VAR && s->scope == p->scope))
@@ -1298,16 +1299,15 @@ static void member(Parser *p, const Class *k) {
   method(p, at.start, kind, constant);
   emit(p, OP_MEMBER, kind, NULL);
 }
-static Code *default_constructor(Parser *p, bool subclass) {
-  Code *outer = p->code,
-       *f = p->code = new_code(p, subclass ? SUBCLASS : CLASS);
+static void default_constructor(Parser *p, const Class *k, bool subclass) {
+  Code *outer = p->code, *f = new_code(p, subclass ? SUBCLASS : CLASS);
+  p->code = outer->ins[k->class].fn = f;
   if (subclass) {
     op(p, OP_REST);
     emit(p, OP_SUPER, -1, NULL);
     op(p, OP_POP);
   }
   p->code = outer;
-  return f;
 }
 // Push a class. The name it has for itself is a constant of its own.
 static void class(Parser *p, const char *start, Obj *name) {
@@ -1331,7 +1331,7 @@ static void class(Parser *p, const char *start, Obj *name) {
     if (!eat(p, ";"))
       member(p, &k);
   if (!p->code->ins[k.class].fn)
-    p->code->ins[k.class].fn = default_constructor(p, subclass);
+    default_constructor(p, &k, subclass);
   Code *f = p->code->ins[k.class].fn;
   f->source = start;
   f->length = (int)(p->t.previous - start);

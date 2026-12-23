@@ -29,6 +29,27 @@ static long long growth(JSRuntime *rt, JSContext *c, const char *script) {
   JS_ComputeMemoryUsage(rt, &after);
   return (long long)(after.malloc_size - before.malloc_size);
 }
+// Wherever memory runs out, everything goes back in the end.
+static int starved(const char *script) {
+  int failed = 0, runs = 0;
+  for (size_t spare = 64; spare < 50000; spare += spare / 40 + 16, runs++) {
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *c = flea_new_context(rt, FLEA_STRICT);
+    JSMemoryUsage usage;
+    JS_ComputeMemoryUsage(rt, &usage);
+    JS_SetMemoryLimit(rt, (size_t)usage.malloc_size + spare);
+    JSValue v = eval(c, script);
+    failed += JS_IsException(v);
+    JS_FreeValue(c, JS_IsException(v) ? JS_GetException(c) : v);
+    JS_FreeContext(c);
+    JS_ComputeMemoryUsage(rt, &usage);
+    CHECK(usage.malloc_size == 0);
+    JS_FreeRuntime(rt);
+  }
+  CHECK(failed > 0 && failed < runs);
+  printf("out of memory in %d of %d runs\n", failed, runs);
+  return 0;
+}
 static int cancel(JSRuntime *rt, void *opaque) {
   (void)rt;
   int *calls = opaque;
@@ -270,6 +291,7 @@ int main(void) {
       "class A { m",
       "class A {} class A {}",
       "class A { m(a, a) {} }",
+      "class A { m() { { function f() {} function f() {} } } }",
       "class A { constructor() { super(); } }",
       "class A extends Object { m() { super(); } }",
       "class A extends Object { constructor() { ({m() { super(); }}); } }",
@@ -385,6 +407,10 @@ int main(void) {
   }
   v = eval(c, "1+2");
   CHECK(JS_IsNumber(v) && v.n == 3);
+  CHECK(!starved("class A { #a = [1]; static n = 1; static { this.m = 2; }"
+                 "  get a() { return this.#a; } #b() { return 3; } }"
+                 "class B extends A { x = super.a; ['y'] = () => this.x; }"
+                 "[1, 2].map(() => new (class extends B {})().y()[0]);"));
   JS_FreeContext(c);
   JS_ComputeMemoryUsage(rt, &end);
   CHECK(end.malloc_size == 0);
