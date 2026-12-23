@@ -149,7 +149,9 @@ static inline bool callable(V v) {
   return v.tag == OBJ && (v.o->native || v.o->code);
 }
 V call(Ctx *, V fn, V self, int argc, V *args);
-V apply(Ctx *, V fn, V self, V args); // an array or like one
+V construct(Ctx *, V fn, V self, int argc, V *args); // calls a class too
+typedef V Caller(Ctx *, V fn, V self, int argc, V *args);
+V apply(Ctx *, Caller *, V fn, V self, V args); // an array or like one
 V native(Ctx *, Native, const char *name, int arity);
 void change_function(Ctx *, V); // before its name or length may change
 V make_error(Ctx *, const char *kind, V message);

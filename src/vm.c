@@ -97,9 +97,9 @@ static V closure(Ctx *c, Code *code, V env, V self) {
   code->owner->refs++;
   fn.o->code = code;
   fn.o->env = env;
-  if (code->arrow)
+  if (code->role == ARROW)
     fn.o->self = self;
-  else if (!code->method) {
+  else if (code->role < METHOD) {
     V proto = object(c, c->object_proto);
     install(c, proto, "constructor", fn);
     Prop *p = define(c, fn, "prototype");
@@ -114,6 +114,12 @@ static void define_field(Ctx *c, V v, Key key, V x) {
   Prop *p = c->failed || !key.bits ? NULL : define_key(c, v, key);
   if (p)
     *p = (Prop){.key = p->key, .value = x};
+}
+// Give a property a getter or a setter. It keeps the other one of the two.
+static void define_accessor(Prop *p, bool set, V fn) {
+  if (!p->accessor)
+    *p = (Prop){.key = p->key, .accessor = true};
+  *(set ? &p->set : &p->get) = fn;
 }
 static void copy_fields(Ctx *c, V to, V from, V *except, int n) {
   if (from.tag <= NIL)
@@ -131,14 +137,15 @@ static void copy_fields(Ctx *c, V to, V from, V *except, int n) {
 }
 // Name a function by the computed key it is stored under.
 static void name_closure(Ctx *c, V fn, const char *prefix, Key key) {
-  if (!key.bits || !callable(fn) || !fn.o->code || fn.o->code->name)
+  if (!key.bits || !callable(fn) || !fn.o->code || fn.o->code->name ||
+      fn.o->kind == CHANGED_FUNCTION)
     return;
   change_function(c, fn);
   V name = binary(c, OP_ADD, str(c, prefix), key_string(c, key), 0);
   if (!c->failed)
     own_key(fn, c->name)->value = name;
 }
-V call(Ctx *c, V fn, V self, int argc, V *args) {
+static V invoke(Ctx *c, V fn, V self, int argc, V *args, bool making) {
   if (c->failed)
     return JS_EXCEPTION;
   if (fn.tag != OBJ || (!fn.o->native && !fn.o->code))
@@ -153,14 +160,37 @@ V call(Ctx *c, V fn, V self, int argc, V *args) {
       JS_FreeValue(c, v);
   } else {
     Code *code = fn.o->code;
-    if (code->arrow)
+    if (code->role == ARROW)
       self = fn.o->self;
-    else if (self.tag == UNDEF || self.tag == NIL)
+    else if ((self.tag == UNDEF || self.tag == NIL) && !code->strict)
       self = c->global;
-    v = run(c, code, fn.o->env, self, fn, argc, args);
+    if (code->role == CLASS && !making)
+      v = JS_ThrowTypeError(
+          c, "Class constructor %s cannot be invoked without 'new'",
+          code->name ? code->name->str : "");
+    else
+      v = run(c, code, fn.o->env, self, fn, argc, args);
   }
   c->depth--;
   return c->failed ? JS_EXCEPTION : v;
+}
+V call(Ctx *c, V fn, V self, int argc, V *args) {
+  return invoke(c, fn, self, argc, args, false);
+}
+V construct(Ctx *c, V fn, V self, int argc, V *args) {
+  return invoke(c, fn, self, argc, args, true);
+}
+static bool constructs(Ctx *c, V fn) {
+  if (!callable(fn))
+    return false;
+  return fn.o->code ? fn.o->code->role < METHOD
+                    : fn.o->host || own(c, fn, "prototype");
+}
+// Compatible mode leaves out errors that code in a class still expects.
+static void insist(Ctx *c, const Code *code, int changed, Key key) {
+  if (!changed && code->strict)
+    JS_ThrowTypeError(c, "cannot change '%s'",
+                      key_chars(key, (char[KEY_CHARS]){0}));
 }
 typedef struct {
   int pc, sp;
@@ -179,7 +209,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     env = scope(c, parent);
     if (code->needs_name)
       put_key(c, env, name_key(code->name), fn);
-    if (!code->arrow && code->needs_arguments) {
+    if (code->role != ARROW && code->needs_arguments) {
       V arguments = object(c, c->object_proto);
       for (int i = 0; i < argc && !c->failed; i++)
         put_key(c, arguments, index_key(c, i), args[i]);
@@ -312,13 +342,16 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       PUSH(a);
       break;
     }
-    case OP_STORE:
-      a = resolve(c, env, name_key(in.literal));
-      if (a.tag == UNDEF && !c->compat)
+    case OP_STORE: {
+      Key key = name_key(in.literal);
+      a = resolve(c, env, key);
+      if (a.tag == UNDEF && (!c->compat || code->strict))
         fail(c, "ReferenceError", "%s is not defined", in.literal->str);
       else
-        put_key(c, a.tag == UNDEF ? c->global : a, name_key(in.literal), TOP);
+        insist(c, code, put_key(c, a.tag == UNDEF ? c->global : a, key, TOP),
+               key);
       break;
+    }
     case OP_DEF:
       set_up(c, code, n >= 2 ? local : env, &in, &TOP);
       break;
@@ -337,7 +370,12 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       a = POP();
       if (in.op == OP_METHOD)
         PUSH(a);
-      PUSH(in.op == OP_DEL ? boolean(del(c, a, key) > 0) : get_key(c, a, key));
+      if (in.op == OP_DEL) {
+        int gone = del(c, a, key);
+        insist(c, code, gone, key);
+        PUSH(boolean(gone > 0));
+      } else
+        PUSH(get_key(c, a, key));
       break;
     }
     case OP_SET: {
@@ -345,7 +383,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       Key key = value_key(c, POP());
       a = POP();
       if (key.bits)
-        put_key(c, a, key, x);
+        insist(c, code, put_key(c, a, key, x), key);
       PUSH(x);
       break;
     }
@@ -362,11 +400,32 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       Key key = value_key(c, POP());
       name_closure(c, x, n ? "set " : "get ", key);
       Prop *p = c->failed ? NULL : define_key(c, TOP, key);
-      if (p) {
-        if (!p->accessor)
-          *p = (Prop){.key = p->key, .accessor = true};
-        *(n ? &p->set : &p->get) = x;
-      }
+      if (p)
+        define_accessor(p, n, x);
+      break;
+    }
+    case OP_CLASS: {
+      x = closure(c, in.fn, env, JS_UNDEFINED);
+      Prop *p = own(c, x, "prototype");
+      if (!p)
+        break;
+      p->readonly = true;
+      PUSH(x);
+      PUSH(p->value);
+      break;
+    }
+    case OP_MEMBER: {
+      x = POP();
+      Key key = value_key(c, POP());
+      name_closure(c, x, n == GETTER ? "get " : n == SETTER ? "set " : "", key);
+      Prop *p = c->failed ? NULL : define_key(c, TOP, key);
+      if (!p)
+        break;
+      if (n)
+        define_accessor(p, n == SETTER, x);
+      else
+        *p = (Prop){.key = p->key, .value = x};
+      p->hidden = true;
       break;
     }
     case OP_COPY:
@@ -435,17 +494,18 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       V *argv = stack + sp;
       b = POP();
       if (in.op == OP_NEW) {
-        Prop *own_proto = callable(b) ? own(c, b, "prototype") : NULL;
-        if (callable(b) && !b.o->host && !own_proto) {
-          JS_ThrowTypeError(c, "function is not a constructor");
+        if (!constructs(c, b)) {
+          JS_ThrowTypeError(c, "value is not a constructor");
           break;
         }
+        Prop *own_proto = own(c, b, "prototype");
         V p = own_proto && !own_proto->accessor ? own_proto->value
                                                 : get(c, b, "prototype");
         a = object(c, p.tag == OBJ ? p : c->object_proto);
       } else
         a = POP();
-      x = n < 0 ? apply(c, b, a, list) : call(c, b, a, n, argv);
+      Caller *how = in.op == OP_NEW ? construct : call;
+      x = n < 0 ? apply(c, how, b, a, list) : how(c, b, a, n, argv);
       PUSH(in.op == OP_NEW && x.tag != OBJ ? a : x);
       break;
     }
@@ -584,7 +644,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       if (b.tag != NUM)
         break;
       x = num(b.n + (n > 0 ? 1 : -1));
-      put_key(c, a, key, x);
+      insist(c, code, put_key(c, a, key, x), key);
       PUSH(n == 2 || n == -2 ? b : x);
       break;
     }

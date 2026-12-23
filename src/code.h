@@ -31,6 +31,9 @@ typedef enum {
   OP_COPY,     // keys...,(n others),base,value -> without value, whose fields
                // base gets, except for the i keys
   OP_PROTO,    // base,value -> base
+  OP_CLASS,    // push a new class with the constructor fn, and its prototype
+  OP_MEMBER,   // class,prototype,key,function -> class,prototype. i=GETTER,
+               // SETTER or neither
   OP_APPEND,   // array,value -> array. i=1 appends a hole instead of a value
   OP_SPREAD,   // array,items -> array
   OP_GATHER,   // i values -> array
@@ -96,6 +99,13 @@ typedef enum {
 } Op;
 // The value is a function above its receiver, or both must be left undefined.
 enum { CHAIN_CALL = 1, CHAIN_METHOD = 2 };
+enum { GETTER = 1, SETTER = 2 };
+typedef enum {
+  FUNCTION,
+  CLASS,  // the constructor of one, which only new can call
+  METHOD, // cannot be called by new, like an arrow function
+  ARROW
+} Role;
 typedef struct {
   Op op;
   int line;
@@ -119,7 +129,9 @@ struct Code {
   Obj **names;         // that are unset at first, as in Ins
   Obj **vars;          // of a script: names that let must not have taken
   int argc, arity;     // params to bind on entry, and those a caller must give
-  bool arrow, script, method, split; // has an OP_BODY
+  Role role;
+  bool script, split; // has an OP_BODY
+  bool strict;        // inside a class, where JavaScript has its strict mode
   const char *source; // text of the function, kept in the strings of its owner
   int length;
   void *strings;

@@ -257,8 +257,33 @@ int main(void) {
     CHECK(JS_IsException(eval(c, unfinished[i])));
     JS_FreeValue(c, JS_GetException(c));
   }
-  // Names declared twice are found before anything runs.
+  // So are classes that cannot be, before anything runs.
   JS_FreeValue(c, eval(c, "var ran = false;"));
+  const char *wrong[] = {
+      "class { }",
+      "class A { constructor() {} constructor() {} }",
+      "class A { 'constructor'() {} constructor() {} }",
+      "class A { get constructor() {} }",
+      "class A { get x(a) {} }",
+      "class A { set x() {} }",
+      "class A { m() {}, n() {} }",
+      "class A { m",
+      "class A {} class A {}",
+      "class A { m(a, a) {} }",
+  };
+  for (size_t i = 0; i < sizeof wrong / sizeof *wrong; i++) {
+    char program[128];
+    snprintf(program, sizeof program, "ran = true; %s", wrong[i]);
+    CHECK(JS_IsException(eval(c, program)));
+    err = JS_GetException(c);
+    message = JS_ToCString(c, err);
+    CHECK(message && strstr(message, "SyntaxError"));
+    JS_FreeCString(c, message);
+    JS_FreeValue(c, err);
+  }
+  v = eval(c, "ran === false");
+  CHECK(JS_IsBool(v) && JS_ToBool(c, v));
+  // Names declared twice are found just as early.
   const char *twice[] = {
       "let a; let a;",
       "const a = 1; let a;",

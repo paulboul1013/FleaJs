@@ -278,7 +278,7 @@ FN(fn_string) {
   return finish(c, &b);
 }
 FN(fn_call) { return call(c, self, ARG(0), n ? n - 1 : 0, n ? a + 1 : NULL); }
-V apply(Ctx *c, V fn, V self, V args) {
+V apply(Ctx *c, Caller *how, V fn, V self, V args) {
   int len = length(c, args);
   if ((size_t)len > SIZE_MAX / sizeof(V))
     return JS_ThrowOutOfMemory(c);
@@ -287,7 +287,7 @@ V apply(Ctx *c, V fn, V self, V args) {
     return JS_EXCEPTION;
   for (int i = 0; i < len && !c->failed && tick(c); i++)
     values[i] = get_key(c, args, index_key(c, i));
-  V result = c->failed ? JS_EXCEPTION : call(c, fn, self, len, values);
+  V result = c->failed ? JS_EXCEPTION : how(c, fn, self, len, values);
   if (values)
     mem(c, values, 0);
   return result;
@@ -298,7 +298,7 @@ FN(fn_apply) {
     return call(c, self, ARG(0), 0, NULL);
   if (args.tag != OBJ)
     return JS_ThrowTypeError(c, "expected array-like arguments");
-  return apply(c, self, ARG(0), args);
+  return apply(c, call, self, ARG(0), args);
 }
 
 FN(arr_new) {

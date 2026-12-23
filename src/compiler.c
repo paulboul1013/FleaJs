@@ -51,7 +51,6 @@ typedef struct {
   struct Symbol *params;
   Type result;
   bool typed, rest;
-  Obj *repeated; // the name of two parameters, as only some functions may have
   int count, required;
 } Signature;
 // How a name is declared, or that it is only assigned to. DEF knows the kinds
@@ -100,7 +99,12 @@ typedef struct {
   Type value;
   Signature callee, current;
   bool returned;
+  bool strict; // in a class
   int conditional;
+  struct {
+    Code *in, *class;
+    int start, end;
+  } anonymous; // the last class without a name, and where its instructions are
 } Parser;
 
 // Code keeps its strings and names alive through roots. Nothing is collected
@@ -118,7 +122,7 @@ void free_code(Ctx *c, Code *f) {
     release(c, f->params[i]);
   for (int i = 0; i < f->count; i++) {
     release(c, f->ins[i].literal);
-    if (f->ins[i].op == OP_FN)
+    if (f->ins[i].op == OP_FN || f->ins[i].op == OP_CLASS)
       free_code(c, f->ins[i].fn);
   }
   for (Text *t = f->strings, *next; t; t = next) {
@@ -611,6 +615,9 @@ static int ahead(Parser *p, int (*look)(Parser *)) {
 static Op expr(Parser *, int);
 static void statement(Parser *);
 static void pattern(Parser *, int kind);
+static void scope(Parser *);
+static void leave(Parser *);
+static void define_name(Parser *, int kind, Obj *name);
 static void template(Parser *p) {
   for (bool first = true, more = true; more; first = false) {
     const char *text = p->t.next, *end = template_text(p);
@@ -725,7 +732,13 @@ static Ins take(Parser *p) {
 // a declaration, and for kind -1 anything that can be assigned to.
 static bool element(Parser *p, int kind, const Ins *fetch, int n, bool rest,
                     Symbol **symbol);
-static Signature function(Parser *p, const char *start, Obj *name, bool arrow,
+static Code *new_code(Parser *p, Role role) {
+  Code *f = resize(p, NULL, sizeof *f);
+  *f = (Code){.role = role, .strict = p->strict, .owner = p->root};
+  p->functions++;
+  return f;
+}
+static Signature function(Parser *p, const char *start, Obj *name, Role role,
                           Obj *single) {
   Signature parent = p->current;
   bool returned = p->returned;
@@ -737,12 +750,9 @@ static Signature function(Parser *p, const char *start, Obj *name, bool arrow,
   Loop *loop = p->loop;
   Finally *finally = p->finally;
   int scope = p->scope, tries = p->tries, hoist = p->hoist, inner = p->inner;
-  p->functions++;
   op(p, OP_FN);
-  Code *f = resize(p, NULL, sizeof(*f));
-  *f = (Code){
-      .name = name ? hold(name) : NULL, .arrow = arrow, .owner = p->root};
-  last(p)->fn = f;
+  Code *f = last(p)->fn = new_code(p, role);
+  f->name = name ? hold(name) : NULL;
   p->code = f;
   p->loop = NULL;
   p->finally = NULL;
@@ -793,9 +803,8 @@ static Signature function(Parser *p, const char *start, Obj *name, bool arrow,
     for (Symbol *s = p->symbols; s && s->owner == f; s = s->prev) {
       if (!s->outer || s->outer->owner != f || s->outer->kind != PARAM)
         continue;
-      if (!simple || arrow || !p->c->compat)
+      if (!simple || role != FUNCTION || p->strict || !p->c->compat)
         repeated(p, s->name);
-      sig.repeated = s->name;
     }
   }
   f->arity = sig.required;
@@ -810,9 +819,9 @@ static Signature function(Parser *p, const char *start, Obj *name, bool arrow,
   if (recursive)
     recursive->signature = sig;
   p->current = sig;
-  if (arrow)
+  if (role == ARROW)
     expect(p, "=>");
-  if (arrow && !is(p, "{")) {
+  if (role == ARROW && !is(p, "{")) {
     expr(p, 2);
     check_type(p, sig.result, p->value);
     op(p, OP_RETURN);
@@ -833,7 +842,7 @@ static Signature function(Parser *p, const char *start, Obj *name, bool arrow,
       f->ins[prologue - 1].op = OP_NOP;
   }
   hoist_declarations(p, prologue);
-  if (f->arrow && f->needs_arguments)
+  if (role == ARROW && f->needs_arguments)
     outer->needs_arguments = true;
   drop_symbols(&p->vars, vars); // which hide parameters of the same name
   drop_symbols(&p->symbols, saved);
@@ -960,14 +969,21 @@ static int arguments(Parser *p, Signature sig) {
   expect(p, ")");
   return spread ? -1 : n;
 }
-// A lone function expression takes the name of what it is assigned to.
-static bool nameless(Parser *p, int before) {
-  Ins *i = last(p);
-  return p->code->count == before + 1 && i->op == OP_FN && !i->fn->name;
+// A lone function or class expression takes the name of what it is assigned to.
+static Code *nameless(Parser *p, int before) {
+  Code *f = NULL;
+  int end = p->code->count;
+  if (end == before + 1 && last(p)->op == OP_FN)
+    f = last(p)->fn;
+  else if (p->anonymous.in == p->code && p->anonymous.start == before &&
+           p->anonymous.end == end)
+    f = p->anonymous.class;
+  return f && !f->name ? f : NULL;
 }
 static void name_function(Parser *p, int before, Obj *name) {
-  if (nameless(p, before))
-    last(p)->fn->name = hold(name);
+  Code *f = nameless(p, before);
+  if (f)
+    f->name = hold(name);
 }
 // Push the key of a property, and give the name if it was one.
 static Obj *property_key(Parser *p, bool *constant) {
@@ -993,38 +1009,45 @@ static Obj *property_key(Parser *p, bool *constant) {
   *constant = p->code->count == before + 1 && last(p)->op == OP_STR;
   return name;
 }
-static void accessor(Parser *p, const char *start, bool set) {
-  bool constant;
-  property_key(p, &constant);
-  Obj *name = NULL;
-  if (constant) {
-    Ins *key = last(p);
-    const char *text = key->literal ? key->literal->str : key->s;
-    size_t n = key->literal ? key->literal->len : (size_t)key->i;
+// Skip a word before the name of a method, unless it is the name itself.
+static bool modifier(Parser *p, const char *word) {
+  Token at = p->t;
+  if (!eat(p, word))
+    return false;
+  if (p->t.kind != PUNCT || is(p, "["))
+    return true;
+  p->t = at;
+  return false;
+}
+static int access(Parser *p) {
+  return modifier(p, "get") ? GETTER : modifier(p, "set") ? SETTER : 0;
+}
+// Compile a method for the key on the stack, or the given kind of accessor.
+static void method(Parser *p, const char *start, int access, bool constant) {
+  Ins *key = last(p);
+  Obj *name = constant ? key->literal : NULL;
+  if (constant && access) {
+    size_t n = name ? name->len : (size_t)key->i;
     char *full = copy(p, NULL, n + 4);
-    memcpy(full, set ? "set " : "get ", 4);
-    memcpy(full + 4, text, n);
+    memcpy(full, access == SETTER ? "set " : "get ", 4);
+    memcpy(full + 4, name ? name->str : key->s, n);
     name = share(p, full, n + 4);
   }
-  Signature sig = function(p, start, NULL, false, NULL);
-  if (sig.count != set || sig.rest)
-    error(p, set ? "a setter takes one parameter"
-                 : "a getter takes no parameters");
-  Code *f = last(p)->fn;
-  f->method = true;
-  f->name = name ? hold(name) : NULL;
-  emit(p, OP_ACCESSOR, set, NULL);
+  Signature sig = function(p, start, NULL, METHOD, NULL);
+  if (access && (sig.count != (access == SETTER) || sig.rest))
+    error(p, access == SETTER ? "a setter takes one parameter"
+                              : "a getter takes no parameters");
+  if (name)
+    last(p)->fn->name = hold(name);
 }
 static void property(Parser *p) {
   Token at = p->t;
   bool constant;
+  int kind = access(p);
   Obj *name = property_key(p, &constant);
-  if (name && !is(p, ":") && !is(p, "(") && !is(p, ",") && !is(p, "}")) {
-    bool set = !strcmp(name->str, "set");
-    if (!set && strcmp(name->str, "get"))
-      error(p, "expected property value");
-    take(p);
-    accessor(p, at.start, set);
+  if (kind) {
+    method(p, at.start, kind, constant);
+    emit(p, OP_ACCESSOR, kind == SETTER, NULL);
     return;
   }
   int before = p->code->count;
@@ -1037,12 +1060,9 @@ static void property(Parser *p) {
   }
   if (eat(p, ":"))
     expr(p, 2);
-  else if (is(p, "(")) {
-    Obj *name = function(p, at.start, NULL, false, NULL).repeated;
-    if (name)
-      repeated(p, name);
-    last(p)->fn->method = true;
-  } else if (name)
+  else if (is(p, "("))
+    method(p, at.start, 0, constant);
+  else if (name)
     emit_name(p, OP_LOAD, 0, name);
   else
     error(p, "expected property value");
@@ -1071,6 +1091,59 @@ static void collection(Parser *p, bool arr) {
       break;
     }
   }
+}
+// Compile a method of the class whose OP_CLASS is given, or its constructor.
+static void member(Parser *p, int class) {
+  Token at = p->t;
+  int kind = access(p);
+  bool constant, computed = is(p, "[");
+  property_key(p, &constant);
+  Obj *name = constant && !computed ? last(p)->literal : NULL;
+  if (name && !strcmp(name->str, "constructor")) {
+    if (kind)
+      error(p, "a constructor cannot be an accessor");
+    if (p->code->ins[class].fn)
+      error(p, "a class has only one constructor");
+    take(p);
+    function(p, at.start, NULL, CLASS, NULL);
+    p->code->ins[class].fn = take(p).fn;
+    return;
+  }
+  method(p, at.start, kind, constant);
+  emit(p, OP_MEMBER, kind, NULL);
+}
+// Push a class. The name it has for itself is a constant of its own.
+static void class(Parser *p, const char *start, Obj *name) {
+  bool strict = p->strict;
+  int before = p->code->count;
+  p->strict = true;
+  enter(p);
+  scope(p);
+  if (name)
+    bind_type(p, name, TY_ANY, CONST)->unset = true;
+  int class = op(p, OP_CLASS);
+  expect(p, "{");
+  while (!eat(p, "}"))
+    if (!eat(p, ";"))
+      member(p, class);
+  if (!p->code->ins[class].fn)
+    p->code->ins[class].fn = new_code(p, CLASS);
+  Code *f = p->code->ins[class].fn;
+  f->source = start;
+  f->length = (int)(p->t.previous - start);
+  op(p, OP_POP);
+  if (name) {
+    f->name = hold(name);
+    p->code->ins[p->scope - 1].op = OP_ENTER;
+    emit_name(p, OP_DEF, CONST, name);
+  }
+  leave(p);
+  p->depth--;
+  p->strict = strict;
+  p->anonymous.in = p->code;
+  p->anonymous.class = f;
+  p->anonymous.start = before;
+  p->anonymous.end = p->code->count;
 }
 static Ins reference(Parser *p, Op ref) {
   if (ref != OP_GET && ref != OP_LOAD)
@@ -1140,7 +1213,7 @@ static Op primary(Parser *p) {
   int first = p->code->count, chain = -1;
   const char *start = p->t.start;
   if (is(p, "(") && p->t.start >= p->plain && ahead(p, arrow_params)) {
-    callee = function(p, start, NULL, true, NULL);
+    callee = function(p, start, NULL, ARROW, NULL);
     value = TY_FUNCTION;
   } else if (eat(p, "(")) {
     ref = expr(p, 1);
@@ -1152,9 +1225,12 @@ static Op primary(Parser *p) {
     value = TY_OBJECT;
   } else if (eat(p, "function")) {
     Obj *name = p->t.kind == ID ? id(p) : NULL;
-    callee = function(p, start, name, false, NULL);
+    callee = function(p, start, name, FUNCTION, NULL);
     value = TY_FUNCTION;
     last(p)->fn->needs_name = name != NULL;
+  } else if (eat(p, "class")) {
+    class(p, start, p->t.kind == ID && !is(p, "extends") ? id(p) : NULL);
+    value = TY_FUNCTION;
   } else if (is(p, "/") || is(p, "/="))
     regex(p);
   else if (p->t.kind == NUMBER) {
@@ -1184,7 +1260,7 @@ static Op primary(Parser *p) {
   } else {
     Obj *name = id(p);
     if (is(p, "=>")) {
-      callee = function(p, start, NULL, true, name);
+      callee = function(p, start, NULL, ARROW, name);
       value = TY_FUNCTION;
     } else {
       Symbol *binding = name->symbol;
@@ -2010,7 +2086,7 @@ static void try_statement(Parser *p) {
 }
 static void function_statement(Parser *p, const char *start, bool hoisted) {
   Obj *name = id(p);
-  Signature sig = function(p, start, name, false, NULL);
+  Signature sig = function(p, start, name, FUNCTION, NULL);
   int kind = p->scope ? BLOCK_FUNCTION : VAR;
   bind_type(p, name, TY_ANY, kind)->signature = sig;
   if (hoisted) {
@@ -2019,6 +2095,14 @@ static void function_statement(Parser *p, const char *start, bool hoisted) {
     p->inner += p->scope ? 3 : 0;
   }
   define_name(p, kind, name);
+}
+static void class_statement(Parser *p, const char *start) {
+  if (is(p, "extends"))
+    error(p, "expected a class name");
+  Obj *name = id(p);
+  bind_type(p, name, TY_ANY, LET)->unset = true;
+  class(p, start, name);
+  define_name(p, LET, name);
 }
 // A function that is all of a branch exists in its block once that has run.
 static void branch(Parser *p) {
@@ -2040,6 +2124,8 @@ static void statement(Parser *p) {
     block(p);
   else if (eat(p, "function"))
     function_statement(p, start, true);
+  else if (eat(p, "class"))
+    class_statement(p, start);
   else if (eat(p, "if")) {
     paren(p);
     int no = op(p, OP_JF);

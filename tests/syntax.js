@@ -209,3 +209,49 @@ same(early.join(), "1,2,case,even,outer");
 for (let i = 0; i < 1; i++) { let i = "body"; same(i, "body"); }
 try { throw "thrown"; } catch (e) { var e; same(e, "thrown"); { let e = "block"; same(e, "block"); } }
 (function f(g) { { let g = 1; } var g; function h() {} var h; let f = "own"; same(`${f} ${g} ${typeof h}`, "own 2 function"); })(2);
+
+// A class makes objects that share its methods, which no loop comes across.
+class Point {
+  constructor(x, y = 2) { this.x = x; this.y = y; }
+  sum() { return this.x + this.y; }
+  get double() { return 2 * this.sum(); }
+  set both(v) { this.x = this.y = v; }
+  ["re" + "set"]() { this.both = 0; return this; }
+  get() { return "get"; } static() { return "static"; } 0() { return "zero"; };
+}
+let point = new Point(1), found = [];
+for (const key in point) found.push(key);
+same([point.sum(), point.double, point.reset().sum(), point.get(), point.static(), point[0]()].join(), "3,6,0,get,static,zero");
+same(`${found} ${Object.keys(Point.prototype)} ${typeof Point} ${Point.name} ${Point.length} ${point.sum.name} ${point.reset.name}`, "x,y  function Point 1 sum reset");
+same(point instanceof Point && point.constructor === Point && !("prototype" in point.sum), true);
+same(String(class { m() { return 1; } }) + String(point.sum), "class { m() { return 1; } }sum() { return this.x + this.y; }");
+same(JSON.stringify([new (class { constructor() { return {own: 1}; } })(), new (class { constructor() { this.a = 1; return 5; } })()]), '[{"own":1},{"a":1}]');
+
+// Only new can call one, and its code hears of every mistake.
+function thrown(f) { try { return f(); } catch (e) { return e.name; } }
+class Careful {
+  get only() { return 1; }
+  self() { return this; }
+  inner() { return (function() { return this; })(); }
+  write() { this.only = 2; }
+  count() { this.only++; }
+  leak() { leaked = 1; }
+  drop() { delete Careful.prototype; }
+  rename() { Careful = null; }
+}
+let careful = new Careful(), {self} = careful;
+same([thrown(() => Careful()), thrown(() => Careful.call({})), thrown(() => new careful.self()), self(), careful.inner()].join(), "TypeError,TypeError,TypeError,,");
+same([thrown(() => careful.write()), thrown(() => careful.count()), thrown(() => careful.leak()), thrown(() => careful.drop()), thrown(() => careful.rename()), typeof leaked].join(), "TypeError,TypeError,ReferenceError,TypeError,TypeError,undefined");
+
+// Its name works like that of a let. Inside, it always means the class.
+early = [];
+{
+  tried(() => new Shape());
+  class Shape { me() { return Shape; } }
+  const Same = Shape;
+  Shape = null;
+  same(new Same().me() === Same, true);
+}
+tried(() => Shape);
+let Plain = class {}, Given = class Own { me() { return Own.name; } }, table = {Kept: class {}, ["Com" + "puted"]: class {}};
+same([early, Plain.name, Given.name, new Given().me(), typeof Own, table.Kept.name, table.Computed.name, (class {}).name].join(), "ReferenceError,ReferenceError,Plain,Own,Own,undefined,Kept,Computed,");
