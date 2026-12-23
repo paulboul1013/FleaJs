@@ -127,7 +127,8 @@ static V encode_nul(Ctx *c, V text) {
 Key value_key(Ctx *c, V v) {
   if (v.tag == NUM && v.n >= 0 && v.n < UINT32_MAX && v.n == (uint32_t)v.n)
     return index_key(c, (size_t)v.n);
-  v = tostring(c, v);
+  if (v.tag != STR)
+    v = tostring(c, v);
   if (v.tag == STR && v.o->interned)
     return name_key(v.o);
   if (v.tag == STR && memchr(v.o->str, 0, v.o->len))

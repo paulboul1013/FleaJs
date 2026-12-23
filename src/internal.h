@@ -166,7 +166,6 @@ V primitive(Ctx *, V);
 double tonumber(Ctx *, V);
 bool truth(V);
 bool equal(V, V);
-bool tick(Ctx *);
 void *mem(Ctx *, void *,
           size_t); // realloc, 0 frees, NULL on OOM with failed set
 V root(V);
@@ -179,6 +178,11 @@ struct JSRuntime {
   int (*interrupt)(JSRuntime *, void *);
   void *data;
 };
+bool interrupted(Ctx *); // by the host, which ends the script
+// Take this before each step that a script can repeat.
+static inline bool tick(Ctx *c) {
+  return !c->failed && (c->ticks++ & 255 || !interrupted(c));
+}
 void collect(Ctx *, Obj *, V *, int);
 void builtins(Ctx *);
 void codecs(Ctx *);

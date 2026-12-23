@@ -64,16 +64,12 @@ void JS_ComputeMemoryUsage(JSRuntime *r, JSMemoryUsage *m) {
 void JS_SetContextOpaque(Ctx *c, void *p) { c->opaque = p; }
 void *JS_GetContextOpaque(Ctx *c) { return c->opaque; }
 
-bool tick(Ctx *c) {
-  if (c->failed)
+bool interrupted(Ctx *c) {
+  if (!c->rt->interrupt || !c->rt->interrupt(c->rt, c->rt->data))
     return false;
-  if ((c->ticks++ & 255) == 0 && c->rt->interrupt &&
-      c->rt->interrupt(c->rt, c->rt->data)) {
-    JS_ThrowInternalError(c, "interrupted");
-    c->fatal = true;
-    JS_SetUncatchableError(c, c->error);
-    return false;
-  }
+  JS_ThrowInternalError(c, "interrupted");
+  c->fatal = true;
+  JS_SetUncatchableError(c, c->error);
   return true;
 }
 static bool heap(V v) { return v.tag == OBJ || v.tag == STR; }
