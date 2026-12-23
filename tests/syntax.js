@@ -404,3 +404,22 @@ class Stamp extends Passing { #stamp = 1; static read(o) { return o.#stamp; } }
 let stamped = {};
 new Stamp(stamped);
 same([Stamp.read(stamped), thrown(() => new Stamp(stamped)), Object.keys(stamped).length].join(), "1,TypeError,0");
+
+// The text of a class is strict from "extends" on, and what it extends runs
+// before the private names of the class exist.
+let fixed = Object.defineProperty({}, "r", { value: 1 });
+same([thrown(() => class { [undeclared = 1]() {} }), typeof undeclared].join(), "ReferenceError,undefined");
+same([thrown(() => class { [(fixed.r = 2, "k")]() {} }), thrown(() => class { [(delete fixed.r, "k")] = 1; }), thrown(() => class extends (fixed.r = 2, Object) {})].join(), "TypeError,TypeError,TypeError");
+class Around {
+  #x = "outer";
+  make() { let read; class Within extends (read = o => o.#x, Object) { #x = "inner"; x() { return this.#x; } } return [read(this), new Within().x(), thrown(() => read(new Within()))].join(); }
+}
+same(new Around().make(), "outer,inner,TypeError");
+class Rootless extends null { static set() { super.x = 1; return Rootless.x; } set() { super.x = 1; } get() { return super.x; } }
+same([Rootless.set(), thrown(() => Rootless.prototype.set()), thrown(() => Rootless.prototype.get())].join(), "1,TypeError,TypeError");
+
+// A class without a name of its own has the one it gets when its static members
+// run.
+let part = "by", keyed = { [part + "Key"]: class { static seen = this.name; } };
+class Holder { static [part] = class { static seen = this.name; }; [part + "2"] = class { static seen = this.name; }; }
+same([keyed.byKey.seen, Holder.by.seen, new Holder().by2.seen].join(), "byKey,by,by2");

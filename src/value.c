@@ -516,6 +516,11 @@ int put_key(Ctx *c, V v, Key key, V x) {
   return 1;
 }
 int put_above(Ctx *c, V from, Key key, V self, V x) {
+  if (!c->failed && from.tag == NIL) {
+    JS_ThrowTypeError(c, "cannot set '%s' above a prototype without one",
+                      key_chars(key, (char[KEY_CHARS]){0}));
+    return -1;
+  }
   Prop *rule = c->failed ? NULL : lookup(c, from, key);
   if (rule && rule->accessor)
     return use_setter(c, rule, self, key, x);

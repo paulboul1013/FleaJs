@@ -71,7 +71,8 @@ typedef struct Symbol {
   struct Symbol *prev, *allocated;
   struct Symbol *outer; // the next of the same name
   Obj *name;
-  int kind, position; // the number of instructions before it
+  int kind, position; // the number of instructions before it, or for a wanted
+                      // private name its line
   bool unset;         // until its DEF has run
   int access;         // of a private name: GETTER, SETTER, STATIC
   Type type, inferred;
@@ -109,7 +110,8 @@ typedef struct {
   struct {
     Code *in, *class;
     int start, end;
-  } anonymous; // the last class without a name, and where its instructions are
+    int naming; // before anything runs that can see the name, or -1
+  } anonymous;  // the last class without a name, and where its instructions are
 } Parser;
 
 // Code keeps its strings and names alive through roots. Nothing is collected
@@ -423,7 +425,8 @@ static int emit(Parser *p, Op op, int i, char *s) {
     f->cap = f->cap ? 2 * f->cap : 16;
     f->ins = resize(p, f->ins, sizeof(Ins) * f->cap);
   }
-  f->ins[f->count] = (Ins){.op = op, .line = p->t.line, .i = i, .s = s};
+  f->ins[f->count] =
+      (Ins){.op = op, .line = p->t.line, .i = i, .strict = p->strict, .s = s};
   return f->count++;
 }
 static int op(Parser *p, Op o) { return emit(p, o, 0, NULL); }
@@ -1031,6 +1034,14 @@ static Code *nameless(Parser *p, int before) {
     f = p->anonymous.class;
   return f && !f->name ? f : NULL;
 }
+// The same if only running it tells the name. A class gets it before its static
+// members run.
+static bool nameless_yet(Parser *p, int before) {
+  Code *f = nameless(p, before);
+  if (f && f == p->anonymous.class && p->anonymous.naming >= 0)
+    p->code->ins[p->anonymous.naming].op = OP_NAME;
+  return f;
+}
 static void name_function(Parser *p, int before, Obj *name) {
   Code *f = nameless(p, before);
   if (f)
@@ -1130,7 +1141,7 @@ static void property(Parser *p) {
     error(p, "expected property value");
   if (key)
     name_function(p, before, key);
-  bool unnamed = !proto && nameless(p, before);
+  bool unnamed = !proto && nameless_yet(p, before);
   emit(p, proto ? OP_PROTO : OP_FIELD, unnamed, NULL);
 }
 static void collection(Parser *p, bool arr) {
@@ -1187,13 +1198,13 @@ static void declare_private(Parser *p, int access) {
 }
 // Forget the names wanted since then that are declared by now. Report the rest
 // if there is no class left to declare them.
-static void settle_wanted(Parser *p, Symbol *before) {
+static void settle_wanted(Parser *p, Symbol *before, bool inside) {
   for (Symbol **s = &p->wanted; *s != before;)
     if ((*s)->name->symbol)
       *s = (*s)->prev;
     else
       s = &(*s)->prev;
-  if (p->strict || !p->wanted)
+  if (inside || !p->wanted)
     return;
   char text[128];
   snprintf(text, sizeof text,
@@ -1245,7 +1256,7 @@ static void field(Parser *p, const Class *k, int flags, bool constant) {
     error(p, "arguments in the field of a class");
   if (constant && key)
     name_function(p, before, key);
-  flags = FIELD | (flags & HIDDEN) | (nameless(p, before) ? NAMED : 0);
+  flags = FIELD | (flags & HIDDEN) | (nameless_yet(p, before) ? NAMED : 0);
   emit(p, OP_MEMBER, flags, NULL);
   close_code(p, &outer);
   semi(p);
@@ -1322,14 +1333,15 @@ static void class(Parser *p, const char *start, Obj *name) {
   scope(p);
   if (name)
     bind_type(p, name, TY_ANY, CONST)->unset = true;
-  Class k = {.statics = op(p, OP_NOP)};
   bool subclass = eat(p, "extends");
   if (subclass)
     expr(p, 15);
   Symbol *wanted = p->wanted;
+  scope(p); // of its private names, which what it extends cannot see
   int privates = op(p, OP_NOP);
-  k.class = emit(p, OP_CLASS, subclass, NULL);
+  Class k = {.class = emit(p, OP_CLASS, subclass, NULL)};
   k.init = op(p, OP_NOP);
+  k.statics = op(p, OP_NOP);
   expect(p, "{");
   while (!eat(p, "}"))
     if (!eat(p, ";"))
@@ -1347,12 +1359,29 @@ static void class(Parser *p, const char *start, Obj *name) {
       close_code(p, &outer);
     }
   op(p, OP_POP);
+  if (fields[1]) { // make it where it finds the private names
+    op(p, OP_FN);
+    last(p)->fn = fields[1];
+    p->code->ins[k.statics].op = OP_NOP;
+    p->code->ins[k.statics].fn = NULL;
+    op(p, OP_SWAP);
+  }
+  settle_wanted(p, wanted, strict);
+  Obj **names = scope_names(p, p->symbols, PRIVATES);
+  if (names) {
+    p->code->ins[privates].op = OP_PRIVATE;
+    p->code->ins[privates].names = names;
+    p->code->ins[p->scope - 1].op = OP_ENTER;
+  }
+  leave(p);
   if (name) {
     f->name = hold(name);
     p->code->ins[p->scope - 1].op = OP_ENTER;
     emit_name(p, OP_DEF, CONST, name);
   }
+  p->anonymous.naming = -1;
   if (fields[1]) { // call it with the class, which stays on the stack
+    p->anonymous.naming = op(p, OP_NOP);
     op(p, OP_SWAP);
     if (fields[1]->needs_home)
       emit(p, OP_HOME, 1, NULL);
@@ -1362,13 +1391,6 @@ static void class(Parser *p, const char *start, Obj *name) {
     op(p, OP_POP);
   }
   p->strict = strict;
-  settle_wanted(p, wanted);
-  Obj **names = scope_names(p, p->symbols, PRIVATES);
-  if (names) {
-    p->code->ins[privates].op = OP_PRIVATE;
-    p->code->ins[privates].names = names;
-    p->code->ins[p->scope - 1].op = OP_ENTER;
-  }
   leave(p);
   p->depth--;
   p->anonymous.in = p->code;
@@ -2032,9 +2054,15 @@ static void jump_out(Parser *p, Loop *l, bool again) {
   }
   *head = emit(p, OP_JUMP, *head, NULL);
 }
+// A single statement after a condition, a loop or a label.
+static void check_single(Parser *p) {
+  if (is(p, "class") || (p->strict && is(p, "function")))
+    error(p, "a declaration needs a block here");
+}
 static void loop_body(Parser *p, int next, bool post) {
   Loop loop = open_loop(p, LOOP);
   p->loop = &loop;
+  check_single(p);
   statement(p);
   if (post) {
     link_jumps(p, loop.continues, p->code->count);
@@ -2181,6 +2209,7 @@ static void labelled(Parser *p) {
   here.repeats = is(p, "for") || is(p, "while") || is(p, "do");
   p->t = at;
   p->loop = &here;
+  check_single(p);
   statement(p);
   link_jumps(p, here.breaks, p->code->count);
   p->loop = here.outer;
@@ -2380,6 +2409,7 @@ static void class_statement(Parser *p, const char *start) {
 // A function that is all of a branch exists in its block once that has run.
 static void branch(Parser *p) {
   const char *start = p->t.start;
+  check_single(p);
   if (p->scope && eat(p, "function"))
     function_statement(p, start, false);
   else

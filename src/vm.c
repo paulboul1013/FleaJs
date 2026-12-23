@@ -249,8 +249,8 @@ APART void cannot_change(Ctx *c, Key key) {
   JS_ThrowTypeError(c, "cannot change '%s'",
                     key_chars(key, (char[KEY_CHARS]){0}));
 }
-static inline void insist(Ctx *c, const Code *code, int changed, Key key) {
-  if (!changed && code->strict)
+static inline void insist(Ctx *c, const Ins *in, int changed, Key key) {
+  if (!changed && in->strict)
     cannot_change(c, key);
 }
 // Where super looks things up.
@@ -275,10 +275,10 @@ APART V find_special(Ctx *c, V env, int how, V base, Key key) {
 static inline V find(Ctx *c, V env, int how, V base, Key key) {
   return how ? find_special(c, env, how, base, key) : get_key(c, base, key);
 }
-APART void change_special(Ctx *c, const Code *code, V env, int how, V base,
+APART void change_special(Ctx *c, const Ins *in, V env, int how, V base,
                           Key key, V x) {
   if (how == ABOVE) {
-    insist(c, code, put_above(c, above(c, env), key, base, x), key);
+    insist(c, in, put_above(c, above(c, env), key, base, x), key);
     return;
   }
   Prop *p = find_private(c, base, key, "write");
@@ -291,12 +291,12 @@ APART void change_special(Ctx *c, const Code *code, V env, int how, V base,
   else
     p->value = x;
 }
-static inline void change(Ctx *c, const Code *code, V env, int how, V base,
+static inline void change(Ctx *c, const Ins *in, V env, int how, V base,
                           Key key, V x) {
   if (how)
-    change_special(c, code, env, how, base, key, x);
+    change_special(c, in, env, how, base, key, x);
   else
-    insist(c, code, put_key(c, base, key, x), key);
+    insist(c, in, put_key(c, base, key, x), key);
 }
 // Make a class, which extends the parent if there is one.
 static V make_class(Ctx *c, Code *code, V env, V *extended) {
@@ -442,6 +442,10 @@ APART V *class_step(Ctx *c, const Ins *in, V env, V *top) {
     top -= 2;
     add_member(c, top - 1, n,
                n & HIDDEN ? name_key(top->o) : value_key(c, *top), top[1]);
+    break;
+  case OP_NAME:
+    top[-3] = tostring(c, top[-3]);
+    name_closure(c, top[-1], "", value_key(c, top[-3]));
     break;
   case OP_HOME:
     top[-1].o->self = top[-1 - n];
@@ -604,10 +608,10 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     case OP_STORE: {
       Key key = name_key(in->literal);
       a = resolve(c, env, key);
-      if (a.tag == UNDEF && (!c->compat || code->strict))
+      if (a.tag == UNDEF && (!c->compat || in->strict))
         fail(c, "ReferenceError", "%s is not defined", in->literal->str);
       else
-        insist(c, code, put_key(c, a.tag == UNDEF ? c->global : a, key, TOP),
+        insist(c, in, put_key(c, a.tag == UNDEF ? c->global : a, key, TOP),
                key);
       break;
     }
@@ -633,7 +637,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
         fail(c, "ReferenceError", "cannot delete a property of super");
       else if (in->op == OP_DEL) {
         int gone = del(c, a, key);
-        insist(c, code, gone, key);
+        insist(c, in, gone, key);
         PUSH(boolean(gone > 0));
       } else
         PUSH(find(c, env, n, a, key));
@@ -644,7 +648,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       Key key = n == PRIVATE ? name_key(POP().o) : value_key(c, POP());
       a = POP();
       if (key.bits)
-        change(c, code, env, n, a, key, x);
+        change(c, in, env, n, a, key, x);
       PUSH(x);
       break;
     }
@@ -669,6 +673,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     case OP_INIT:
     case OP_PRIVATE:
     case OP_MEMBER:
+    case OP_NAME:
     case OP_HOME:
     case OP_SUPER:
       sp = (int)(class_step(c, in, env, stack + sp) - stack);
@@ -901,7 +906,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       if (b.tag != NUM)
         break;
       x = num(b.n + (n > 0 ? 1 : -1));
-      change(c, code, env, how, a, key, x);
+      change(c, in, env, how, a, key, x);
       PUSH(n == 2 || n == -2 ? b : x);
       break;
     }

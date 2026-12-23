@@ -38,16 +38,17 @@ typedef enum {
   OP_MEMBER,   // base,key,value -> base. Add to a prototype, the class below
                // it, or an object that gets a field. i=flags
   OP_PRIVATE,  // make private names, which the current scope keeps
-  OP_HOME,     // function -> function, which finds super above the object that
-               // is i below it on the stack
-  OP_SUPER,    // args... -> this. Construct what the class extends. i as in NEW
-  OP_APPEND,   // array,value -> array. i=1 appends a hole instead of a value
-  OP_SPREAD,   // array,items -> array
-  OP_GATHER,   // i values -> array
-  OP_TAIL,     // items -> array of those from i on
-  OP_ARG,      // push argument i
-  OP_REST,     // push an array of the arguments from i on
-  OP_PICK,     // push the value i below the top
+  OP_NAME,   // key,x,class -> key,x,class. Name the class before x runs for it
+  OP_HOME,   // function -> function, which finds super above the object that
+             // is i below it on the stack
+  OP_SUPER,  // args... -> this. Construct what the class extends. i as in NEW
+  OP_APPEND, // array,value -> array. i=1 appends a hole instead of a value
+  OP_SPREAD, // array,items -> array
+  OP_GATHER, // i values -> array
+  OP_TAIL,   // items -> array of those from i on
+  OP_ARG,    // push argument i
+  OP_REST,   // push an array of the arguments from i on
+  OP_PICK,   // push the value i below the top
   OP_DUP,
   OP_DUP2,
   OP_POP,
@@ -130,6 +131,7 @@ typedef struct {
   int line;
   Obj *literal; // rooted
   int i;
+  bool strict; // from the text of a class, where JavaScript is strict
   union {
     double n;
     char *s;
@@ -150,7 +152,7 @@ struct Code {
   int argc, arity;     // params to bind on entry, and those a caller must give
   Role role;
   bool script, split; // has an OP_BODY
-  bool strict;        // inside a class, where JavaScript has its strict mode
+  bool strict;        // from the text of a class, like its instructions
   const char *source; // text of the function, kept in the strings of its owner
   int length;
   void *strings;
