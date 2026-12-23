@@ -275,6 +275,11 @@ int main(void) {
       "class A extends Object { constructor() { ({m() { super(); }}); } }",
       "class A { m() { super; } }",
       "class A extends { }",
+      "class A { a b }",
+      "class A { a = 1, b }",
+      "class A { constructor = 1 }",
+      "class A { a = arguments }",
+      "class A extends Object { a = () => super() }",
       "({a: () => super.x});",
       "({a: function() { super.x; }});",
   };

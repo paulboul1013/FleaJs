@@ -33,8 +33,10 @@ typedef enum {
   OP_PROTO,    // base,value -> base
   OP_CLASS,    // push a new class with the constructor fn, and its prototype.
                // i=1 pops what it extends first
-  OP_MEMBER,   // class,prototype,key,function -> class,prototype. i=GETTER,
-               // SETTER or neither
+  OP_INIT,     // class,prototype -> class,prototype. Each new object goes
+               // through fn, which sets its fields
+  OP_MEMBER,   // base,key,value -> base. Add to a prototype, or to an object if
+               // it is a field. i=flags
   OP_HOME,     // function -> function, which finds super above the object that
                // is i below it on the stack
   OP_SUPER,    // args... -> this. Construct what the class extends. i as in NEW
@@ -103,7 +105,12 @@ typedef enum {
 } Op;
 // The value is a function above its receiver, or both must be left undefined.
 enum { CHAIN_CALL = 1, CHAIN_METHOD = 2 };
-enum { GETTER = 1, SETTER = 2 };
+enum {
+  GETTER = 1,
+  SETTER = 2,
+  FIELD = 4,
+  NAMED = 8 // the field holds a new function, which takes the name of its key
+};
 // How GET, SET, DEL and METHOD, with i, and UPDATE, with n, look for a key.
 enum { ABOVE = 1 }; // where super does, for the base this
 typedef enum {

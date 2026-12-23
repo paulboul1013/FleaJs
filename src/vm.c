@@ -183,8 +183,14 @@ static V invoke(Ctx *c, V fn, V self, int argc, V *args, bool making) {
 V call(Ctx *c, V fn, V self, int argc, V *args) {
   return invoke(c, fn, self, argc, args, false);
 }
+static void set_fields(Ctx *c, V class, V self) {
+  if (class.o->self.tag == OBJ)
+    call(c, class.o->self, self, 0, NULL);
+}
 // Give self, or the object that the constructor returns instead.
 V construct(Ctx *c, V fn, V self, int argc, V *args) {
+  if (fn.o->code && fn.o->code->role == CLASS)
+    set_fields(c, fn, self);
   V x = invoke(c, fn, self, argc, args, true);
   if (x.tag != OBJ)
     return c->failed ? JS_EXCEPTION : self;
@@ -263,7 +269,22 @@ static V call_super(Ctx *c, V env, int argc, V *args, V *list) {
     return fail(c, "ReferenceError",
                 "Super constructor may only be called once");
   this->get = JS_UNDEFINED;
-  return this->value = made;
+  this->value = made;
+  set_fields(c, this->set, made);
+  return made;
+}
+// Add to what a class makes, replacing anything that is not there to stay.
+static Prop *define_member(Ctx *c, V v, Key key) {
+  if (c->failed || !key.bits)
+    return NULL;
+  if (callable(v) && has_own_key(c, v, key) && !own_key(v, key))
+    change_function(c, v);
+  Prop *p = define_key(c, v, key);
+  if (!p || !p->fixed)
+    return p;
+  JS_ThrowTypeError(c, "cannot redefine '%s'",
+                    key_chars(key, (char[KEY_CHARS]){0}));
+  return NULL;
 }
 typedef struct {
   int pc, sp;
@@ -500,18 +521,26 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       PUSH(own(c, x, "prototype")->value);
       break;
     }
+    case OP_INIT:
+      x = closure(c, in.fn, env, JS_UNDEFINED);
+      if (c->failed)
+        break;
+      x.o->self = TOP;
+      stack[sp - 2].o->self = x;
+      break;
     case OP_MEMBER: {
       x = POP();
       Key key = value_key(c, POP());
-      name_closure(c, x, n == GETTER ? "get " : n == SETTER ? "set " : "", key);
-      Prop *p = c->failed ? NULL : define_key(c, TOP, key);
+      if (!(n & FIELD) || n & NAMED)
+        name_closure(c, x, n & GETTER ? "get " : n & SETTER ? "set " : "", key);
+      Prop *p = define_member(c, TOP, key);
       if (!p)
         break;
-      if (n)
-        define_accessor(p, n == SETTER, x);
+      if (n & (GETTER | SETTER))
+        define_accessor(p, n & SETTER, x);
       else
         *p = (Prop){.key = p->key, .value = x};
-      p->hidden = true;
+      p->hidden = !(n & FIELD);
       break;
     }
     case OP_HOME:

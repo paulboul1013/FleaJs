@@ -124,7 +124,8 @@ void free_code(Ctx *c, Code *f) {
     release(c, f->params[i]);
   for (int i = 0; i < f->count; i++) {
     release(c, f->ins[i].literal);
-    if (f->ins[i].op == OP_FN || f->ins[i].op == OP_CLASS)
+    Op op = f->ins[i].op;
+    if (op == OP_FN || op == OP_CLASS || op == OP_INIT)
       free_code(c, f->ins[i].fn);
   }
   for (Text *t = f->strings, *next; t; t = next) {
@@ -620,6 +621,7 @@ static void pattern(Parser *, int kind);
 static void scope(Parser *);
 static void leave(Parser *);
 static void define_name(Parser *, int kind, Obj *name);
+static void semi(Parser *);
 static void template(Parser *p) {
   for (bool first = true, more = true; more; first = false) {
     const char *text = p->t.next, *end = template_text(p);
@@ -740,29 +742,64 @@ static Code *new_code(Parser *p, Role role) {
   p->functions++;
   return f;
 }
-static Signature function(Parser *p, const char *start, Obj *name, Role role,
-                          Obj *single) {
-  Signature parent = p->current;
-  bool returned = p->returned, method = p->method, making = p->making;
-  p->returned = false;
-  if (role != ARROW) {
-    p->method = role != FUNCTION;
-    p->making = role == SUBCLASS;
-  }
-  Signature sig = {0};
-  Symbol **param = &sig.params;
-  Symbol *saved = p->symbols, *vars = p->vars;
-  Code *outer = p->code;
-  Loop *loop = p->loop;
-  Finally *finally = p->finally;
-  int scope = p->scope, tries = p->tries, hoist = p->hoist, inner = p->inner;
-  op(p, OP_FN);
-  Code *f = last(p)->fn = new_code(p, role);
-  f->name = name ? hold(name) : NULL;
+// What is known of the function around the one to compile.
+typedef struct {
+  Code *code;
+  Loop *loop;
+  Finally *finally;
+  Symbol *symbols, *vars;
+  int scope, tries, hoist, inner;
+  Signature current;
+  bool returned, method, making;
+} Outer;
+static Outer open_code(Parser *p, Code *f) {
+  Outer outer = {.code = p->code,
+                 .loop = p->loop,
+                 .finally = p->finally,
+                 .symbols = p->symbols,
+                 .vars = p->vars,
+                 .scope = p->scope,
+                 .tries = p->tries,
+                 .hoist = p->hoist,
+                 .inner = p->inner,
+                 .current = p->current,
+                 .returned = p->returned,
+                 .method = p->method,
+                 .making = p->making};
   p->code = f;
   p->loop = NULL;
   p->finally = NULL;
   p->scope = p->tries = p->hoist = p->inner = 0;
+  p->returned = false;
+  if (f->role != ARROW) {
+    p->method = f->role != FUNCTION;
+    p->making = f->role == SUBCLASS;
+  }
+  return outer;
+}
+static void close_code(Parser *p, const Outer *outer) {
+  drop_symbols(&p->vars, outer->vars); // which hide parameters of the same name
+  drop_symbols(&p->symbols, outer->symbols);
+  p->code = outer->code;
+  p->loop = outer->loop;
+  p->finally = outer->finally;
+  p->scope = outer->scope;
+  p->tries = outer->tries;
+  p->hoist = outer->hoist;
+  p->inner = outer->inner;
+  p->current = outer->current;
+  p->returned = outer->returned;
+  p->method = outer->method;
+  p->making = outer->making;
+}
+static Signature function(Parser *p, const char *start, Obj *name, Role role,
+                          Obj *single) {
+  Signature sig = {0};
+  Symbol **param = &sig.params;
+  op(p, OP_FN);
+  Code *f = last(p)->fn = new_code(p, role);
+  f->name = name ? hold(name) : NULL;
+  Outer outer = open_code(p, f);
   Symbol *recursive = name ? bind_type(p, name, TY_ANY, OWN_NAME) : NULL;
   if (!single)
     expect(p, "(");
@@ -836,10 +873,6 @@ static Signature function(Parser *p, const char *start, Obj *name, Role role,
     if (!p->returned)
       check_type(p, sig.result, TY_UNDEFINED);
   }
-  p->returned = returned;
-  p->method = method;
-  p->making = making;
-  p->current = parent;
   f->source = start;
   f->length = (int)(p->t.previous - start);
   f->names = unset_names(p, p->symbols, true, !prologue);
@@ -851,18 +884,10 @@ static Signature function(Parser *p, const char *start, Obj *name, Role role,
   }
   hoist_declarations(p, prologue);
   if (role == ARROW) {
-    outer->needs_arguments |= f->needs_arguments;
-    outer->needs_home |= f->needs_home;
+    outer.code->needs_arguments |= f->needs_arguments;
+    outer.code->needs_home |= f->needs_home;
   }
-  drop_symbols(&p->vars, vars); // which hide parameters of the same name
-  drop_symbols(&p->symbols, saved);
-  p->code = outer;
-  p->scope = scope;
-  p->loop = loop;
-  p->finally = finally;
-  p->tries = tries;
-  p->hoist = hoist;
-  p->inner = inner;
+  close_code(p, &outer);
   return sig;
 }
 static int arrow_params(Parser *p) {
@@ -1109,21 +1134,63 @@ static void collection(Parser *p, bool arr) {
     }
   }
 }
-// Compile a method of the class whose OP_CLASS is given, or its constructor.
+// Compile a field with the key on the stack. All those of a class share one
+// function, that of the given instruction.
+static void field(Parser *p, int init, bool constant) {
+  Obj *key = constant ? last(p)->literal : NULL;
+  if (!constant) { // find the key now and keep it as a variable
+    char text[16];
+    size_t n = (size_t)snprintf(text, sizeof text, ".%d", p->code->count);
+    key = share(p, text, n);
+    op(p, OP_TEXT);
+    define_name(p, CONST, key);
+  }
+  if (!p->code->ins[init].fn) {
+    p->code->ins[init].fn = new_code(p, METHOD);
+    p->code->ins[init].op = OP_INIT;
+  }
+  Code *f = p->code->ins[init].fn;
+  Outer outer = open_code(p, f);
+  if (!f->count)
+    op(p, OP_THIS);
+  if (constant) {
+    op(p, OP_NOP);
+    *last(p) = outer.code->ins[--outer.code->count];
+  } else
+    emit_name(p, OP_LOAD, 0, key);
+  int before = f->count;
+  if (eat(p, "="))
+    expr(p, 2);
+  else
+    op(p, OP_UNDEF);
+  if (f->needs_arguments)
+    error(p, "arguments in the field of a class");
+  if (constant && key)
+    name_function(p, before, key);
+  emit(p, OP_MEMBER, FIELD | (nameless(p, before) ? NAMED : 0), NULL);
+  close_code(p, &outer);
+  semi(p);
+}
+// Compile a member of the class whose OP_CLASS is given.
 static void member(Parser *p, int class) {
   Token at = p->t;
   int kind = access(p);
   bool constant, computed = is(p, "[");
   property_key(p, &constant);
   Obj *name = constant && !computed ? last(p)->literal : NULL;
+  bool field_only = !kind && !is(p, "(");
   if (name && !strcmp(name->str, "constructor")) {
-    if (kind)
-      error(p, "a constructor cannot be an accessor");
+    if (kind || field_only)
+      error(p, "a constructor is no accessor or field");
     if (p->code->ins[class].fn)
       error(p, "a class has only one constructor");
     take(p);
     function(p, at.start, NULL, p->code->ins[class].i ? SUBCLASS : CLASS, NULL);
     p->code->ins[class].fn = take(p).fn;
+    return;
+  }
+  if (field_only) {
+    field(p, class + 1, constant);
     return;
   }
   method(p, at.start, kind, constant);
@@ -1153,6 +1220,7 @@ static void class(Parser *p, const char *start, Obj *name) {
   if (subclass)
     expr(p, 15);
   int class = emit(p, OP_CLASS, subclass, NULL);
+  int init = op(p, OP_NOP); // until there is a field
   expect(p, "{");
   while (!eat(p, "}"))
     if (!eat(p, ";"))
@@ -1162,6 +1230,11 @@ static void class(Parser *p, const char *start, Obj *name) {
   Code *f = p->code->ins[class].fn;
   f->source = start;
   f->length = (int)(p->t.previous - start);
+  if (p->code->ins[init].fn) {
+    Outer outer = open_code(p, p->code->ins[init].fn);
+    hoist_declarations(p, 0);
+    close_code(p, &outer);
+  }
   op(p, OP_POP);
   if (name) {
     f->name = hold(name);

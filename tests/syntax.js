@@ -318,3 +318,32 @@ same([stack.top(), stack.length, Array.isArray(stack), stack instanceof Stack, s
 class Loud extends String { shout() { return this.toUpperCase() + "!"; } }
 class Copy extends Object { constructor(from) { super(from); } }
 same([new Loud("hey").shout(), new Loud("hey").length, new Copy(spot) === spot, new Copy(spot) instanceof Copy].join(), "HEY!,3,false,true");
+
+// Fields are set on each new object, in order, before the constructor runs or
+// once super has returned. Their keys are found only once.
+let made = 0, words = ["one", "two"];
+class Counter {
+  count = 0; step = this.count + 1
+  id = ++made
+  tick = () => { this.count += this.step; return this; }
+  [note(words[0])] = note("value"); [note(words[1])]
+  get = "get"; static = "static"; empty
+  constructor(x = this.step) { this.start = x; }
+}
+same(noted(), "one,two");
+let ticker = new Counter(), {tick} = ticker;
+tick(); tick();
+same([ticker.count, new Counter(5).id, ticker.start, tick.name, ticker.tick === new Counter().tick, noted()].join(), "2,2,1,tick,false,value,value,value");
+same(Object.keys(ticker).join(), "count,step,id,tick,one,two,get,static,empty,start");
+class Early {
+  constructor() { this.seen = Object.keys(this).join(); }
+  set replaced(v) { note("setter"); }
+  shout() { return "early"; }
+}
+class Later extends Early {
+  replaced = 1; said = super.shout(); again = () => super.shout(); Kind = class {};
+  constructor() { super(); this.last = this.said; }
+  shout() { return "later"; }
+}
+let fresh = new Later();
+same([fresh.seen, fresh.replaced, fresh.last, fresh.again(), fresh.shout(), fresh.Kind.name, noted()].join(), ",1,early,early,later,Kind,");
