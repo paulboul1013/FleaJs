@@ -1,6 +1,13 @@
 #include "code.h"
 #include <string.h>
 
+// What only classes need stays out of run(), which is slower the more it holds.
+#ifdef __GNUC__
+#define APART static __attribute__((noinline))
+#else
+#define APART static
+#endif
+
 static V scope(Ctx *c, V outer) {
   V v = object(c, JS_NULL);
   if (v.tag == OBJ)
@@ -151,7 +158,7 @@ static void name_closure(Ctx *c, V fn, const char *prefix, Key key) {
   if (!c->failed)
     own_key(fn, c->name)->value = name;
 }
-static V invoke(Ctx *c, V fn, V self, int argc, V *args, bool making) {
+static inline V invoke(Ctx *c, V fn, V self, int argc, V *args, bool making) {
   if (c->failed)
     return JS_EXCEPTION;
   if (fn.tag != OBJ || (!fn.o->native && !fn.o->code))
@@ -238,16 +245,19 @@ static bool constructs(Ctx *c, V fn) {
                     : fn.o->host || own(c, fn, "prototype");
 }
 // Compatible mode leaves out errors that code in a class still expects.
+APART void cannot_change(Ctx *c, Key key) {
+  JS_ThrowTypeError(c, "cannot change '%s'",
+                    key_chars(key, (char[KEY_CHARS]){0}));
+}
 static inline void insist(Ctx *c, const Code *code, int changed, Key key) {
   if (!changed && code->strict)
-    JS_ThrowTypeError(c, "cannot change '%s'",
-                      key_chars(key, (char[KEY_CHARS]){0}));
+    cannot_change(c, key);
 }
 // Where super looks things up.
 static V above(Ctx *c, V env) {
   return variable(c, env, c->home)->value.o->proto;
 }
-static V find_special(Ctx *c, V env, int how, V base, Key key) {
+APART V find_special(Ctx *c, V env, int how, V base, Key key) {
   if (how == PRIVATE) {
     Prop *p = find_private(c, base, key, "read");
     if (!p)
@@ -265,7 +275,12 @@ static V find_special(Ctx *c, V env, int how, V base, Key key) {
 static inline V find(Ctx *c, V env, int how, V base, Key key) {
   return how ? find_special(c, env, how, base, key) : get_key(c, base, key);
 }
-static void change_private(Ctx *c, V base, Key key, V x) {
+APART void change_special(Ctx *c, const Code *code, V env, int how, V base,
+                          Key key, V x) {
+  if (how == ABOVE) {
+    insist(c, code, put_above(c, above(c, env), key, base, x), key);
+    return;
+  }
   Prop *p = find_private(c, base, key, "write");
   if (!p)
     return;
@@ -278,13 +293,10 @@ static void change_private(Ctx *c, V base, Key key, V x) {
 }
 static inline void change(Ctx *c, const Code *code, V env, int how, V base,
                           Key key, V x) {
-  if (how == PRIVATE)
-    change_private(c, base, key, x);
+  if (how)
+    change_special(c, code, env, how, base, key, x);
   else
-    insist(c, code,
-           how ? put_above(c, above(c, env), key, base, x)
-               : put_key(c, base, key, x),
-           key);
+    insist(c, code, put_key(c, base, key, x), key);
 }
 // Make a class, which extends the parent if there is one.
 static V make_class(Ctx *c, Code *code, V env, V *extended) {
@@ -330,6 +342,14 @@ static V call_super(Ctx *c, V env, int argc, V *args, V *list) {
   set_fields(c, this->set, made);
   return made;
 }
+static void make_private_names(Ctx *c, V env, Obj **names) {
+  for (; *names && !c->failed; names++) {
+    V name = string(c, (*names)->str, (*names)->len);
+    Prop *p = define_key(c, env, name_key(*names));
+    if (p)
+      p->value = name;
+  }
+}
 // Add to what a class makes, replacing anything that is not there to stay.
 static Prop *define_member(Ctx *c, V v, Key key) {
   if (c->failed || !key.bits)
@@ -343,11 +363,97 @@ static Prop *define_member(Ctx *c, V v, Key key) {
                     key_chars(key, (char[KEY_CHARS]){0}));
   return NULL;
 }
+// The base is on the stack. A prototype has its class below it.
+static void add_member(Ctx *c, V *base, int flags, Key key, V x) {
+  if (!(flags & FIELD) || flags & NAMED)
+    name_closure(c, x,
+                 flags & GETTER   ? "get "
+                 : flags & SETTER ? "set "
+                                  : "",
+                 key);
+  if (flags & HIDDEN && flags & FIELD) {
+    add_private(c, *base, (Prop){.key = key, .value = x, .hidden = true});
+    return;
+  }
+  Prop *p = define_member(c,
+                          flags & STATIC   ? base[-1]
+                          : flags & HIDDEN ? base[-1].o->self
+                                           : *base,
+                          key);
+  if (!p)
+    return;
+  if (flags & (GETTER | SETTER))
+    define_accessor(p, flags & SETTER, x);
+  else
+    *p = (Prop){.key = p->key, .value = x, .readonly = flags & HIDDEN};
+  p->hidden = !(flags & FIELD);
+}
+// The variables behind super and, in the constructor of a subclass, this.
+APART void enter_method(Ctx *c, const Code *code, V env, V self, V fn) {
+  Prop *p = code->needs_home ? define_key(c, env, c->home) : NULL;
+  if (p)
+    p->value =
+        code->role < METHOD ? own(c, fn, "prototype")->value : fn.o->self;
+  p = code->role == SUBCLASS ? define_key(c, env, c->self) : NULL;
+  if (p)
+    *p = (Prop){.key = p->key, .value = self, .get = JS_NULL, .set = fn};
+}
+// Without an object to return, such a constructor gives the one super() made.
+APART V leave_subclass(Ctx *c, V env, V result) {
+  if (c->failed || result.tag == OBJ)
+    return result;
+  if (result.tag != UNDEF)
+    return JS_ThrowTypeError(
+        c, "Derived constructors may only return object or undefined");
+  Prop *this = variable(c, env, c->self);
+  check_set(c, this);
+  return this->value;
+}
 typedef struct {
   int pc, sp;
   V env;
 } Handler;
 
+// Run an instruction that only code with classes has. Take the end of the stack
+// and return the new one.
+APART V *class_step(Ctx *c, const Ins *in, V env, V *top) {
+  int n = in->i;
+  V x;
+  switch (in->op) {
+  case OP_CLASS:
+    top -= n;
+    x = make_class(c, in->fn, env, n ? top : NULL);
+    if (c->failed)
+      break;
+    *top++ = x;
+    *top++ = own(c, x, "prototype")->value;
+    break;
+  case OP_INIT:
+    x = closure(c, in->fn, env, JS_UNDEFINED);
+    if (c->failed)
+      break;
+    x.o->self = top[-1];
+    top[-2].o->self = x;
+    break;
+  case OP_PRIVATE:
+    make_private_names(c, env, in->names);
+    break;
+  case OP_MEMBER:
+    top -= 2;
+    add_member(c, top - 1, n,
+               n & HIDDEN ? name_key(top->o) : value_key(c, *top), top[1]);
+    break;
+  case OP_HOME:
+    top[-1].o->self = top[-1 - n];
+    break;
+  default: // OP_SUPER
+    top -= n < 0 ? 1 : n;
+    x = n < 0 ? call_super(c, env, 0, NULL, top)
+              : call_super(c, env, n, top, NULL);
+    *top++ = x;
+  }
+  return top;
+}
 V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
   // A nested VM may have suspended native frames with borrowed references.
   // Pin the previous generation until control returns to the caller.
@@ -369,17 +475,8 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       if (!c->failed)
         arguments.o->kind = ARGUMENTS_OBJECT;
     }
-    if (code->needs_home && code->role != ARROW) {
-      Prop *p = define_key(c, env, c->home);
-      if (p)
-        p->value =
-            code->role < METHOD ? own(c, fn, "prototype")->value : fn.o->self;
-    }
-    if (code->role == SUBCLASS) {
-      Prop *p = define_key(c, env, c->self);
-      if (p)
-        *p = (Prop){.key = p->key, .value = self, .get = JS_NULL, .set = fn};
-    }
+    if (code->role == SUBCLASS || (code->needs_home && code->role != ARROW))
+      enter_method(c, code, env, self, fn);
     for (int i = 0; i < code->argc; i++)
       put_key(c, env, name_key(code->params[i]),
               i < argc ? args[i] : JS_UNDEFINED);
@@ -568,53 +665,13 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
         define_accessor(p, n, x);
       break;
     }
-    case OP_CLASS: {
-      if (n)
-        a = POP();
-      x = make_class(c, in->fn, env, n ? &a : NULL);
-      if (c->failed)
-        break;
-      PUSH(x);
-      PUSH(own(c, x, "prototype")->value);
-      break;
-    }
+    case OP_CLASS:
     case OP_INIT:
-      x = closure(c, in->fn, env, JS_UNDEFINED);
-      if (c->failed)
-        break;
-      x.o->self = TOP;
-      stack[sp - 2].o->self = x;
-      break;
     case OP_PRIVATE:
-      for (Obj **name = in->names; *name && !c->failed; name++) {
-        x = string(c, (*name)->str, (*name)->len);
-        Prop *p = define_key(c, env, name_key(*name));
-        if (p)
-          p->value = x;
-      }
-      break;
-    case OP_MEMBER: {
-      x = POP();
-      Key key = n & HIDDEN ? name_key(POP().o) : value_key(c, POP());
-      if (!(n & FIELD) || n & NAMED)
-        name_closure(c, x, n & GETTER ? "get " : n & SETTER ? "set " : "", key);
-      if (n & HIDDEN && n & FIELD) {
-        add_private(c, TOP, (Prop){.key = key, .value = x, .hidden = true});
-        break;
-      }
-      a = n & STATIC ? stack[sp - 2] : n & HIDDEN ? stack[sp - 2].o->self : TOP;
-      Prop *p = define_member(c, a, key);
-      if (!p)
-        break;
-      if (n & (GETTER | SETTER))
-        define_accessor(p, n & SETTER, x);
-      else
-        *p = (Prop){.key = p->key, .value = x, .readonly = n & HIDDEN};
-      p->hidden = !(n & FIELD);
-      break;
-    }
+    case OP_MEMBER:
     case OP_HOME:
-      TOP.o->self = stack[sp - 1 - n];
+    case OP_SUPER:
+      sp = (int)(class_step(c, in, env, stack + sp) - stack);
       break;
     case OP_COPY:
       x = POP();
@@ -674,16 +731,6 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       break;
     case OP_RESULT:
       result = POP();
-      break;
-    case OP_SUPER:
-      if (n < 0) {
-        x = POP();
-        a = call_super(c, env, 0, NULL, &x);
-      } else {
-        sp -= n;
-        a = call_super(c, env, n, stack + sp, NULL);
-      }
-      PUSH(a);
       break;
     case OP_CALL:
     case OP_NEW: {
@@ -872,14 +919,8 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     }
   }
 done:
-  if (code->role == SUBCLASS && !c->failed && result.tag != OBJ) {
-    Prop *this = variable(c, env, c->self);
-    if (result.tag != UNDEF)
-      JS_ThrowTypeError(
-          c, "Derived constructors may only return object or undefined");
-    check_set(c, this);
-    result = this->value;
-  }
+  if (code->role == SUBCLASS)
+    result = leave_subclass(c, env, result);
   if (boundary)
     c->threshold = previous_threshold;
   mem(c, stack, 0);

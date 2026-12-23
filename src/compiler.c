@@ -286,11 +286,15 @@ static void advance(Parser *p) {
   }
   t->next = s;
 }
-static bool is(Parser *p, const char *s) {
-  return *p->t.start == *s && (size_t)(p->t.next - p->t.start) == strlen(s) &&
-         !memcmp(p->t.start, s, strlen(s));
+static bool spells(const Token *t, const char *s) {
+  size_t n = strlen(s);
+  return (size_t)(t->next - t->start) == n && !memcmp(t->start, s, n);
 }
-static bool eat(Parser *p, const char *s) {
+// The first character is enough to tell most tokens apart.
+static inline bool is(Parser *p, const char *s) {
+  return *p->t.start == *s && spells(&p->t, s);
+}
+static inline bool eat(Parser *p, const char *s) {
   if (!is(p, s))
     return false;
   advance(p);
