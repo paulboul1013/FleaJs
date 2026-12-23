@@ -799,8 +799,8 @@ static int assigned(Parser *p) {
     }
     bool constant = p->t.kind == NUMBER || p->t.kind == STRING ||
                     is(p, "true") || is(p, "false") || is(p, "null");
-    if (is(p, "function")) {
-      while (!is(p, "("))
+    if (eat(p, "function")) {
+      if (p->t.kind == ID)
         advance(p);
       skip_group(p);
       skip_group(p);

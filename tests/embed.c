@@ -238,8 +238,25 @@ int main(void) {
   CHECK(JS_IsException(eval(c, "1+2")));
   JS_FreeValue(c, JS_GetException(c));
   JS_SetMemoryLimit(rt, 0);
-  CHECK(JS_IsException(eval(c, "function incomplete(")));
-  JS_FreeValue(c, JS_GetException(c));
+  // Programs that stop short, some while the compiler is only looking ahead.
+  const char *unfinished[] = {
+      "function incomplete(",
+      "[function",
+      "({a: function f",
+      "`${[function",
+      "[...",
+      "({a: [",
+      "(a, [b",
+      "for (let [",
+      "try {",
+      "switch (1) { case",
+      "({get x() {}, ",
+      "a: for (;;) { `${",
+  };
+  for (size_t i = 0; i < sizeof unfinished / sizeof *unfinished; i++) {
+    CHECK(JS_IsException(eval(c, unfinished[i])));
+    JS_FreeValue(c, JS_GetException(c));
+  }
   v = eval(c, "1+2");
   CHECK(JS_IsNumber(v) && v.n == 3);
   JS_FreeContext(c);
