@@ -434,3 +434,10 @@ let text = new Text("me"), below = Object.create(Object.create(String.prototype)
 String.call(below, "abc");
 same([text.set(), text.toString(), text.length, below.length].join(), "other,me,2,0");
 same([thrown(() => new (class extends Array { length = 2; })()), thrown(() => new (class extends String { 0 = 1; })("ab")), new (class extends Array { size = 2; })().size].join(), "TypeError,TypeError,2");
+
+// After the body of an arrow function, a new line starts a statement.
+let arrowBody = () => { }
++1
+let arrowOne = () => { return 1; }
+/x/.test("x")
+same([typeof arrowBody, arrowOne(), (() => { }) ? 1 : 2].join(), "function,1,1");

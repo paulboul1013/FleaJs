@@ -1482,6 +1482,7 @@ static Op primary(Parser *p) {
     arrow = true;
   } else if (eat(p, "(")) {
     ref = expr(p, 1);
+    ref = ref == OP_FN ? OP_POP : ref;
     value = p->value;
     callee = p->callee;
     expect(p, ")");
@@ -1622,7 +1623,7 @@ static Op primary(Parser *p) {
   }
   p->value = value;
   p->callee = callee;
-  return ref;
+  return arrow ? OP_FN : ref;
 }
 static int precedence(Parser *p) {
   static const char *groups[] = {NULL,
@@ -1705,7 +1706,7 @@ static Op expr(Parser *p, int min) {
   bool coalesced = false, combined = false;
   for (;;) {
     int prec = precedence(p);
-    if (prec < min)
+    if (prec < min || (ref == OP_FN && prec > 1)) // but a comma ends an arrow
       break;
     Type left = p->value;
     if (prec == 1) {

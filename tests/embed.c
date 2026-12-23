@@ -290,6 +290,8 @@ int main(void) {
       "class A { m() {}, n() {} }",
       "class A { m",
       "class A {} class A {}",
+      "() => {} || 1",
+      "let f = () => {} + 1",
       "class A { m(a, a) {} }",
       "class A { m() { { function f() {} function f() {} } } }",
       "class A { constructor() { super(); } }",
