@@ -46,3 +46,31 @@ let operatorErrors=[];
 for (const bad of [()=>1+"1", ()=>"1"*1, ()=>1<"2", ()=>null|0, ()=>-"1", ()=>~true])
   try { bad(); } catch(e) { operatorErrors.push(e.message.split(": ")[1]); }
 check(operatorErrors.join("|")==="cannot apply + to number and string|cannot apply * to string and number|cannot apply < to number and string|cannot apply | to object and number|- expects a number, got string|~ expects a number, got boolean");
+// One text is one property, however the key was made.
+let box={name:1, 5:"five", "x y":2, "":3};
+let na="na", joined=na+"me";
+check(box[joined]===1 && box["name"]===1 && joined in box && box.hasOwnProperty(joined));
+check(box[5]==="five" && box["5"]==="five" && box[2+3]==="five" && "5" in box && 5 in box);
+check(box["05"]===undefined && box["5.0"]===undefined && box[" 5"]===undefined);
+check(box["x"+" y"]===2 && box[""]===3 && box.absent===undefined && !("absent" in box));
+box[-1]="minus"; box[1.5]="half"; box[-0]="zero"; box[1e21]="big";
+check(box["-1"]==="minus" && box["1.5"]==="half" && box["0"]==="zero" && box["1e+21"]==="big");
+box[4294967294]="last index"; box[4294967295]="a name";
+check(box["4294967294"]==="last index" && box["4294967295"]==="a name");
+check(delete box[joined] && !("name" in box) && delete box["5"] && box[5]===undefined);
+box.name=4;
+check(box.name===4 && JSON.parse("{\"name\":7,\"5\":8}")[joined]===7);
+let edge=[]; edge[4294967295]=1; check(edge.length===0);
+edge["3"]=1; check(edge.length===4 && Object.keys(edge).join()==="4294967295,3");
+edge.length=2; check(edge.length===2 && Object.keys(edge).join()==="4294967295");
+let order=[]; for (const k in {b:1, 2:1, a:1, 1:1}) order.push(typeof k+k);
+check(order.join()==="stringb,string2,stringa,string1");
+Object.defineProperty(box, "la"+"zy", {get:function(){return this.name+1;}});
+check(box.lazy===5 && "text"["length"]===4 && "text"["1"]==="e" && "text"[1]==="e");
+let wide={}; for (let i=0;i<40;i++) { wide["k"+String(i)]=i; wide[i]=-i; }
+let total=0; for (const k in wide) total+=wide[k];
+check(total===0 && wide.k39===39 && wide["39"]===-39 && Object.keys(wide).length===80);
+let keyErrors=[];
+for (const bad of [()=>null[7], ()=>undefined[joined], ()=>{"s"[7]=1;}, ()=>missing_name])
+  try { bad(); } catch(e) { keyErrors.push(e.message); }
+check(keyErrors.join("|")==="cannot read '7' from null|cannot read 'name' from undefined|cannot set '7' on primitive|missing_name is not defined");

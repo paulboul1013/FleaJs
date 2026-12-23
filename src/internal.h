@@ -3,18 +3,29 @@
 #include "flea.h"
 typedef JSValue V;
 typedef JSContext Ctx;
+// A property key is an array index, or a name: the one string shared by every
+// use of that text. Equal keys have equal bits.
+typedef struct {
+  uint64_t bits;
+} Key;
+#define NO_KEY ((Key){0})
+static inline bool is_index(Key k) { return k.bits & 1; }
+static inline uint32_t key_index(Key k) { return (uint32_t)(k.bits >> 1); }
+static inline Obj *key_name(Key k) { return (Obj *)(uintptr_t)k.bits; }
+static inline Key name_key(Obj *name) { return (Key){(uintptr_t)name}; }
 typedef struct Prop {
-  char *key;
+  Key key;
   V value, get, set;
   bool hidden, constant;
 } Prop;
 typedef struct Code Code;
 struct Obj {
   Obj *next;
-  bool marked, array, uncatchable, host;
+  bool marked, array, uncatchable, host, interned;
   Obj *gray;
   int *slots;
   int roots;
+  unsigned hash; // of an interned string
   char *str;
   size_t len;
   Prop *props;
@@ -32,6 +43,9 @@ struct JSContext {
   void *opaque;
   Obj *objects;
   Code *codes;
+  Obj **names; // hash table of interned strings, held weakly
+  size_t name_cap, name_count;
+  Key length;
   unsigned depth, ticks;
   size_t threshold, entry; // collect above these in a run, at host entry
   V oom;
@@ -51,17 +65,29 @@ size_t unit_length(V);
 V take_units(Ctx *, Units *, size_t);
 int string_compare(V, V);
 V array(Ctx *);
+Obj *intern(Ctx *, const char *, size_t); // text must not spell an index
+void keep_names(Ctx *, Obj *live, size_t count);
+// These give NO_KEY on failure, and find_key also when the name is not in use.
+Key index_key(Ctx *, size_t);
+Key find_key(Ctx *, const char *);
+Key make_key(Ctx *, const char *);
+Key value_key(Ctx *, V);
+enum { KEY_CHARS = 16 };
+const char *key_chars(Key, char buf[KEY_CHARS]);
+V key_string(Ctx *, Key);
 V get(Ctx *, V, const char *);
+V get_key(Ctx *, V, Key);
 int put(Ctx *, V, const char *, V);
-Prop *lookup(Ctx *, V, const char *);
-Prop *own(V, const char *);
+int put_key(Ctx *, V, Key, V);
+Prop *own(Ctx *, V, const char *);
+Prop *own_key(V, Key);
 Prop *define(Ctx *, V, const char *);
+Prop *define_key(Ctx *, V, Key);
+Prop *lookup(Ctx *, V, Key);
 V call(Ctx *, V fn, V self, int argc, V *args);
 V native(Ctx *, Native, const char *);
 V tostring(Ctx *, V);
 V primitive(Ctx *, V);
-V property_key(Ctx *, V);
-V key_text(Ctx *, const char *);
 double tonumber(Ctx *, V);
 bool truth(V);
 bool equal(V, V);
@@ -69,7 +95,7 @@ bool tick(Ctx *);
 void *mem(Ctx *, void *,
           size_t); // realloc, 0 frees, NULL on OOM with failed set
 V root(V);
-int del(Ctx *, V, const char *);
+int del(Ctx *, V, Key);
 V fail(Ctx *, const char *, const char *, ...);
 V run(Ctx *, Code *, V, V, V, int, V *);
 struct JSRuntime {

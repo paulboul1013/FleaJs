@@ -125,19 +125,15 @@ V native(Ctx *c, Native fn, const char *name) {
   V v = object(c, c->function_proto);
   if (v.tag == OBJ) {
     v.o->native = fn;
-    put(c, v, "name", str(c, name));
+    Key key = make_key(c, name);
+    put(c, v, "name", key.bits ? key_string(c, key) : JS_EXCEPTION);
   }
   return c->failed ? JS_EXCEPTION : v;
 }
-static unsigned hash(const char *s) {
-  unsigned h = 2166136261u;
-  while (*s)
-    h = (h ^ (unsigned char)*s++) * 16777619u;
-  return h;
-}
-static int slot(Obj *o, const char *s) {
-  unsigned mask = (unsigned)o->cap * 2 - 1, i = hash(s) & mask;
-  while (o->slots[i] && strcmp(o->props[o->slots[i] - 1].key, s))
+static int slot(Obj *o, Key key) {
+  unsigned mask = (unsigned)o->cap * 2 - 1;
+  unsigned i = (unsigned)(key.bits * 0x9e3779b97f4a7c15u >> 32) & mask;
+  while (o->slots[i] && o->props[o->slots[i] - 1].key.bits != key.bits)
     i = (i + 1) & mask;
   return (int)i;
 }
@@ -148,7 +144,7 @@ static void index_props(Obj *o) {
   for (int i = 0; i < o->count; i++)
     o->slots[slot(o, o->props[i].key)] = i + 1;
 }
-Prop *own(V v, const char *key) {
+Prop *own_key(V v, Key key) {
   if (v.tag != OBJ)
     return NULL;
   Obj *o = v.o;
@@ -157,14 +153,17 @@ Prop *own(V v, const char *key) {
     return i ? o->props + i - 1 : NULL;
   }
   for (int i = 0; i < o->count; i++)
-    if (!strcmp(o->props[i].key, key))
+    if (o->props[i].key.bits == key.bits)
       return o->props + i;
   return NULL;
 }
-Prop *define(Ctx *c, V v, const char *key) {
+Prop *own(Ctx *c, V v, const char *name) {
+  return own_key(v, find_key(c, name));
+}
+Prop *define_key(Ctx *c, V v, Key key) {
   if (c->failed || v.tag != OBJ)
     return NULL;
-  Prop *p = own(v, key);
+  Prop *p = own_key(v, key);
   if (p)
     return p;
   Obj *o = v.o;
@@ -187,28 +186,15 @@ Prop *define(Ctx *c, V v, const char *key) {
     o->cap = cap;
     index_props(o);
   }
-  char *s = mem(c, NULL, strlen(key) + 1);
-  if (!s)
-    return NULL;
-  strcpy(s, key);
   p = o->props + o->count++;
-  *p = (Prop){.key = s};
+  *p = (Prop){.key = key};
   if (o->slots)
     o->slots[slot(o, key)] = o->count;
   return p;
 }
-static size_t index_of(const char *s) {
-  if (!*s || (*s == '0' && s[1]))
-    return SIZE_MAX;
-  uint64_t n = 0;
-  while (*s) {
-    if (*s < '0' || *s > '9')
-      return SIZE_MAX;
-    n = n * 10 + (*s++ - '0');
-    if (n >= UINT32_MAX)
-      return SIZE_MAX;
-  }
-  return (size_t)n;
+Prop *define(Ctx *c, V v, const char *name) {
+  Key key = make_key(c, name);
+  return key.bits ? define_key(c, v, key) : NULL;
 }
 static V prototype(Ctx *c, V v) {
   switch (v.tag) {
@@ -224,24 +210,28 @@ static V prototype(Ctx *c, V v) {
     return JS_NULL;
   }
 }
-Prop *lookup(Ctx *c, V v, const char *key) {
+Prop *lookup(Ctx *c, V v, Key key) {
   for (int n = 0; n < 512 && v.tag != NIL; n++, v = prototype(c, v)) {
-    Prop *p = own(v, key);
+    Prop *p = own_key(v, key);
     if (p)
       return p;
   }
   return NULL;
 }
-V get(Ctx *c, V v, const char *key) {
+static V unreadable(Ctx *c, V v, const char *name) {
+  return JS_ThrowTypeError(c, "cannot read '%s' from %s", name,
+                           v.tag == NIL ? "null" : "undefined");
+}
+V get_key(Ctx *c, V v, Key key) {
   if (c->failed)
     return JS_EXCEPTION;
   if (v.tag == UNDEF || v.tag == NIL)
-    return JS_ThrowTypeError(c, "cannot read '%s' from %s", key,
-                             v.tag == NIL ? "null" : "undefined");
-  if ((v.tag == STR || (v.tag == OBJ && v.o->array)) && !strcmp(key, "length"))
+    return unreadable(c, v, key_chars(key, (char[KEY_CHARS]){0}));
+  if ((v.tag == STR || (v.tag == OBJ && v.o->array)) &&
+      key.bits == c->length.bits)
     return num((double)(v.tag == STR ? unit_length(v) : v.o->len));
-  if (v.tag == STR) {
-    size_t i = index_of(key);
+  if (v.tag == STR && is_index(key)) {
+    size_t i = key_index(key);
     if (i < v.o->len) {
       Units u = units(v);
       while (i && next_unit(&u) >= 0)
@@ -258,8 +248,17 @@ V get(Ctx *c, V v, const char *key) {
     return call(c, p->get, v, 0, NULL);
   return p->value;
 }
-int del(Ctx *c, V v, const char *key) {
-  Prop *p = own(v, key);
+V get(Ctx *c, V v, const char *name) {
+  Key key = find_key(c, name);
+  if (key.bits)
+    return get_key(c, v, key);
+  // No object can have a name that is not in use.
+  if (c->failed)
+    return JS_EXCEPTION;
+  return v.tag == UNDEF || v.tag == NIL ? unreadable(c, v, name) : JS_UNDEFINED;
+}
+int del(Ctx *c, V v, Key key) {
+  Prop *p = own_key(v, key);
   if (!p)
     return 1;
   Obj *o = v.o;
@@ -272,24 +271,23 @@ int del(Ctx *c, V v, const char *key) {
       o->slots[i] = 0;
       o->slots[slot(o, o->props[entry - 1].key)] = entry;
     }
-    mem(c, p->key, 0);
     if (p != &o->props[--o->count]) {
       *p = o->props[o->count];
       o->slots[slot(o, p->key)] = (int)(p - o->props) + 1;
     }
   } else {
-    mem(c, p->key, 0);
     o->count--;
     memmove(p, p + 1, (size_t)(o->props + o->count - p) * sizeof *p);
     index_props(o);
   }
   return 1;
 }
-int put(Ctx *c, V v, const char *key, V x) {
+int put_key(Ctx *c, V v, Key key, V x) {
+  char chars[KEY_CHARS];
   if (c->failed || x.tag == EXC)
     return -1;
   if (v.tag != OBJ) {
-    JS_ThrowTypeError(c, "cannot set '%s' on primitive", key);
+    JS_ThrowTypeError(c, "cannot set '%s' on primitive", key_chars(key, chars));
     return -1;
   }
   Obj *o = v.o;
@@ -299,10 +297,10 @@ int put(Ctx *c, V v, const char *key, V x) {
     return c->failed ? -1 : 1;
   }
   if (p && p->constant) {
-    JS_ThrowTypeError(c, "assignment to constant '%s'", key);
+    JS_ThrowTypeError(c, "assignment to constant '%s'", key_chars(key, chars));
     return -1;
   }
-  if (o->array && !strcmp(key, "length")) {
+  if (o->array && key.bits == c->length.bits) {
     double n = tonumber(c, x);
     if (!isfinite(n) || n < 0 || n > UINT32_MAX || floor(n) != n) {
       fail(c, "RangeError", "invalid array length");
@@ -311,10 +309,8 @@ int put(Ctx *c, V v, const char *key, V x) {
     if (n < o->len) {
       int j = 0;
       for (int i = 0; i < o->count; i++) {
-        size_t k = index_of(o->props[i].key);
-        if (k != SIZE_MAX && k >= n)
-          mem(c, o->props[i].key, 0);
-        else
+        Key k = o->props[i].key;
+        if (!is_index(k) || key_index(k) < n)
           o->props[j++] = o->props[i];
       }
       o->count = j;
@@ -323,16 +319,17 @@ int put(Ctx *c, V v, const char *key, V x) {
     o->len = (size_t)n;
     return 1;
   }
-  p = define(c, v, key);
+  p = define_key(c, v, key);
   if (!p)
     return -1;
   p->value = x;
-  if (o->array) {
-    size_t i = index_of(key);
-    if (i != SIZE_MAX && i >= o->len)
-      o->len = i + 1;
-  }
+  if (o->array && is_index(key) && key_index(key) >= o->len)
+    o->len = (size_t)key_index(key) + 1;
   return 1;
+}
+int put(Ctx *c, V v, const char *name, V x) {
+  Key key = make_key(c, name);
+  return key.bits ? put_key(c, v, key, x) : -1;
 }
 bool truth(V x) {
   switch (x.tag) {
@@ -418,46 +415,6 @@ V primitive(Ctx *c, V v) {
       return t;
   }
   return tostring(c, v);
-}
-// Property tables and native APIs use NUL-terminated keys. Reserve the
-// modified UTF-8 encoding of U+0000 so a JS key can contain that code unit.
-V property_key(Ctx *c, V v) {
-  V key = tostring(c, v);
-  if (key.tag != STR || !memchr(key.o->str, 0, key.o->len))
-    return key;
-  size_t n = key.o->len;
-  for (size_t i = 0; i < key.o->len; i++)
-    if (!key.o->str[i])
-      n++;
-  V encoded = string(c, NULL, n);
-  if (encoded.tag != STR)
-    return JS_EXCEPTION;
-  char *out = encoded.o->str;
-  for (size_t i = 0; i < key.o->len; i++) {
-    if (key.o->str[i])
-      *out++ = key.o->str[i];
-    else {
-      *out++ = (char)0xc0;
-      *out++ = (char)0x80;
-    }
-  }
-  return encoded;
-}
-V key_text(Ctx *c, const char *key) {
-  V v = str(c, key);
-  if (v.tag != STR)
-    return JS_EXCEPTION;
-  char *out = v.o->str;
-  while (*key) {
-    if ((unsigned char)key[0] == 0xc0 && (unsigned char)key[1] == 0x80) {
-      *out++ = 0;
-      key += 2;
-    } else
-      *out++ = *key++;
-  }
-  v.o->len = (size_t)(out - v.o->str);
-  *out = 0;
-  return v;
 }
 double tonumber(Ctx *c, V v) {
   if (v.tag == OBJ)

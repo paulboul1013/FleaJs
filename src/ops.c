@@ -60,10 +60,9 @@ static V instance_of(Ctx *c, V a, V b) {
 static V has(Ctx *c, V a, V b) {
   if (b.tag != OBJ)
     return JS_ThrowTypeError(c, "invalid in target");
-  V key = property_key(c, a);
-  return boolean(key.tag == STR &&
-                 (lookup(c, b, key.o->str) ||
-                  (b.o->array && !strcmp(key.o->str, "length"))));
+  Key key = value_key(c, a);
+  return boolean(key.bits && (lookup(c, b, key) ||
+                              (b.o->array && key.bits == c->length.bits)));
 }
 static V concat(Ctx *c, V a, V b) {
   a = tostring(c, a);

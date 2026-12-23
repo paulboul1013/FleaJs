@@ -39,7 +39,7 @@ typedef struct {
 } Signature;
 typedef struct Symbol {
   struct Symbol *prev, *allocated;
-  char *name;
+  Obj *name;
   Type type, inferred;
   Signature signature;
   struct Symbol *next_param;
@@ -61,14 +61,24 @@ typedef struct {
   int conditional;
 } Parser;
 
+// Code keeps its strings and names alive through roots. Nothing is collected
+// while compiling, so the parser itself can hold names without them.
+static Obj *hold(Obj *name) { return root((V){.tag = STR, .o = name}).o; }
+static void release(Ctx *c, Obj *name) {
+  if (name)
+    JS_FreeValue(c, (V){.tag = STR, .o = name});
+}
 void free_code(Ctx *c, Code *f) {
   if (!f)
     return;
-  for (int i = 0; i < f->count; i++)
-    if (f->ins[i].op == OP_STR && f->ins[i].literal)
-      JS_FreeValue(c, (V){.tag = STR, .o = f->ins[i].literal});
-    else if (f->ins[i].op == OP_FN)
+  release(c, f->name);
+  for (int i = 0; i < f->argc; i++)
+    release(c, f->params[i]);
+  for (int i = 0; i < f->count; i++) {
+    release(c, f->ins[i].literal);
+    if (f->ins[i].op == OP_FN)
       free_code(c, f->ins[i].fn);
+  }
   for (Text *t = f->strings, *next; t; t = next) {
     next = t->next;
     mem(c, t, 0);
@@ -206,10 +216,18 @@ static Op operator(Parser *p, size_t len, Op first, Op final) {
   }
   return OP_NOP;
 }
-static char *id(Parser *p) {
+static Obj *share(Parser *p, const char *s, size_t n) {
+  Obj *shared = intern(p->c, s, n);
+  if (!shared)
+    longjmp(p->fail, 1);
+  return shared;
+}
+static Obj *id(Parser *p) {
   if (p->t.kind != ID)
     error(p, "expected identifier");
-  return take(p);
+  Obj *s = share(p, p->t.start, p->t.next - p->t.start);
+  advance(p);
+  return s;
 }
 static const char *const type_names[] = {"any",       "number",  "string",
                                          "boolean",   "object",  "null",
@@ -233,15 +251,15 @@ static void check_type(Parser *p, Type expected, Type actual) {
     longjmp(p->fail, 1);
   }
 }
-static Symbol *lookup_symbol(Parser *p, const char *name) {
+static Symbol *lookup_symbol(Parser *p, Obj *name) {
   for (Symbol *s = p->symbols; s; s = s->prev)
-    if (!strcmp(name, s->name))
+    if (name == s->name)
       return s;
   return NULL;
 }
 // Keep shadowing declarations as well as annotated bindings. The parser
 // owns these records only until compilation finishes (including on error).
-static Symbol *bind_type(Parser *p, char *name, Type type, bool var) {
+static Symbol *bind_type(Parser *p, Obj *name, Type type, bool var) {
   Symbol **link = &p->symbols;
   if (var)
     while (*link && (*link)->owner == p->code && (*link)->scope)
@@ -302,10 +320,6 @@ static char *literal(Parser *p, int *len) {
 }
 static int emit(Parser *p, Op op, int i, char *s) {
   Code *f = p->code;
-  if (op == OP_LOAD && s) {
-    if (!strcmp(s, "arguments"))
-      f->needs_arguments = true;
-  }
   if (f->count == f->cap) {
     if (f->cap > INT_MAX / 2)
       error(p, "program too large");
@@ -317,8 +331,25 @@ static int emit(Parser *p, Op op, int i, char *s) {
 }
 static int op(Parser *p, Op o) { return emit(p, o, 0, NULL); }
 static Ins *last(Parser *p) { return &p->code->ins[p->code->count - 1]; }
+static void emit_name(Parser *p, Op o, int i, Obj *name) {
+  if (o == OP_LOAD && !strcmp(name->str, "arguments"))
+    p->code->needs_arguments = true;
+  emit(p, o, i, NULL);
+  last(p)->literal = hold(name);
+}
+static void emit_key(Parser *p, Obj *name) { emit_name(p, OP_STR, 0, name); }
+// A constant key is shared up front, not looked up on each run.
+static void constant_key(Parser *p) {
+  Ins *i = last(p);
+  if (i->op != OP_STR || i->literal || memchr(i->s, 0, i->i))
+    return;
+  Key key = make_key(p->c, i->s);
+  if (!key.bits)
+    longjmp(p->fail, 1);
+  if (!is_index(key))
+    i->literal = hold(key_name(key));
+}
 static void patch(Parser *p, int idx) { p->code->ins[idx].i = p->code->count; }
-static void text(Parser *p, char *s) { emit(p, OP_STR, strlen(s), s); }
 static void regex(Parser *p) {
   const char *start = p->t.start + 1, *s = start;
   bool cls = false;
@@ -393,7 +424,7 @@ static void hoist_declarations(Parser *p) {
   f->ins = sorted;
   f->cap = f->count;
 }
-static Signature function(Parser *p, char *name, bool arrow, char *single) {
+static Signature function(Parser *p, Obj *name, bool arrow, Obj *single) {
   Signature parent = p->current;
   bool returned = p->returned;
   p->returned = false;
@@ -406,7 +437,8 @@ static Signature function(Parser *p, char *name, bool arrow, char *single) {
   p->functions++;
   op(p, OP_FN);
   Code *f = resize(p, NULL, sizeof(*f));
-  *f = (Code){.name = name, .arrow = arrow, .owner = p->root};
+  *f = (Code){
+      .name = name ? hold(name) : NULL, .arrow = arrow, .owner = p->root};
   last(p)->fn = f;
   p->code = f;
   p->loop = NULL;
@@ -416,14 +448,14 @@ static Signature function(Parser *p, char *name, bool arrow, char *single) {
     expect(p, "(");
   if (single || !eat(p, ")")) {
     int cap = 4;
-    f->params = resize(p, NULL, sizeof(char *) * cap);
+    f->params = resize(p, NULL, sizeof(Obj *) * cap);
     do {
       if (f->argc == cap) {
         cap *= 2;
-        f->params = resize(p, f->params, sizeof(char *) * cap);
+        f->params = resize(p, f->params, sizeof(Obj *) * cap);
       }
-      char *arg = single ? single : id(p);
-      f->params[f->argc++] = arg;
+      Obj *arg = single ? single : id(p);
+      f->params[f->argc++] = hold(arg);
       sig.typed |= !single && is(p, ":");
       Type type = single ? TY_ANY : annotation(p, false);
       *param = bind_type(p, arg, type, false);
@@ -529,7 +561,7 @@ static void collection(Parser *p, bool arr) {
       else
         expr(p, 2);
     } else {
-      char *k = NULL;
+      Obj *k = NULL;
       if (eat(p, "[")) {
         expr(p, 1);
         expect(p, "]");
@@ -537,18 +569,20 @@ static void collection(Parser *p, bool arr) {
         int len;
         char *s = literal(p, &len);
         emit(p, OP_STR, len, s);
-      } else if (p->t.kind == NUMBER)
-        text(p, take(p));
-      else {
+      } else if (p->t.kind == NUMBER) {
+        char *digits = take(p);
+        emit(p, OP_STR, strlen(digits), digits);
+      } else {
         k = id(p);
-        text(p, k);
+        emit_key(p, k);
       }
+      constant_key(p);
       if (eat(p, ":"))
         expr(p, 2);
       else if (is(p, "("))
         function(p, k, false, NULL);
       else if (k)
-        emit(p, OP_LOAD, 0, k);
+        emit_name(p, OP_LOAD, 0, k);
       else
         error(p, "expected property value");
     }
@@ -564,19 +598,26 @@ static Ins reference(Parser *p, Op ref) {
   if (ref != OP_GET && ref != OP_LOAD)
     error(p, "invalid assignment target");
   Ins ins = *last(p);
+  release(p->c, ins.literal);
   p->code->count--;
   return ins;
 }
 // Inference informs reads. Only annotations constrain writes, leaving
 // untyped JavaScript errors (including writes to const) to the VM.
 static Type write_type(Parser *p, Ins target) {
-  Symbol *s = target.op == OP_LOAD ? lookup_symbol(p, target.s) : NULL;
+  Symbol *s = target.op == OP_LOAD ? lookup_symbol(p, target.literal) : NULL;
   return s ? s->type : TY_ANY;
+}
+static void emit_update(Parser *p, Ins target, int amount) {
+  if (target.op == OP_LOAD)
+    emit_name(p, OP_UPDATE, amount, target.literal);
+  else
+    emit(p, OP_UPDATE, amount, NULL);
 }
 static void update(Parser *p, Op ref, int amount) {
   Ins ins = reference(p, ref);
   check_type(p, TY_NUMBER, write_type(p, ins));
-  emit(p, OP_UPDATE, amount, ins.s);
+  emit_update(p, ins, amount);
   advance(p);
 }
 static Op primary(Parser *p) {
@@ -590,7 +631,7 @@ static Op primary(Parser *p) {
     Ins ins = reference(p, expr(p, 15));
     check_type(p, TY_NUMBER, write_type(p, ins));
     p->value = TY_NUMBER;
-    emit(p, OP_UPDATE, delta, ins.s);
+    emit_update(p, ins, delta);
     return ref;
   }
   if (eat(p, "delete")) {
@@ -627,7 +668,7 @@ static Op primary(Parser *p) {
     collection(p, is(p, "["));
     value = TY_OBJECT;
   } else if (eat(p, "function")) {
-    char *name = p->t.kind == ID ? id(p) : NULL;
+    Obj *name = p->t.kind == ID ? id(p) : NULL;
     callee = function(p, name, false, NULL);
     value = TY_FUNCTION;
     last(p)->fn->needs_name = name != NULL;
@@ -656,7 +697,7 @@ static Op primary(Parser *p) {
     value = TY_UNDEFINED;
     op(p, OP_UNDEF);
   } else {
-    char *name = id(p);
+    Obj *name = id(p);
     if (is(p, "=>")) {
       callee = function(p, NULL, true, name);
       value = TY_FUNCTION;
@@ -666,18 +707,19 @@ static Op primary(Parser *p) {
         value = binding->type ? binding->type : binding->inferred;
         callee = binding->signature;
       }
-      emit(p, OP_LOAD, 0, name);
+      emit_name(p, OP_LOAD, 0, name);
       ref = OP_LOAD;
     }
   }
   for (;;) {
     if (eat(p, ".")) {
-      text(p, id(p));
+      emit_key(p, id(p));
       op(p, OP_GET);
       ref = OP_GET;
     } else if (eat(p, "[")) {
       expr(p, 1);
       expect(p, "]");
+      constant_key(p);
       op(p, OP_GET);
       ref = OP_GET;
     } else if (construct) {
@@ -778,7 +820,7 @@ static Op expr(Parser *p, int min) {
           op(p, OP_DUP2);
           op(p, OP_GET);
         } else
-          emit(p, OP_LOAD, 0, target.s);
+          emit_name(p, OP_LOAD, 0, target.literal);
       }
       expr(p, 2);
       if (compound != OP_NOP) {
@@ -786,7 +828,10 @@ static Op expr(Parser *p, int min) {
         op(p, compound);
       }
       check_type(p, write_type(p, target), p->value);
-      emit(p, ref == OP_GET ? OP_SET : OP_STORE, 0, target.s);
+      if (ref == OP_GET)
+        op(p, OP_SET);
+      else
+        emit_name(p, OP_STORE, 0, target.literal);
     } else if (prec == 3) {
       advance(p);
       int no = op(p, OP_JF);
@@ -841,18 +886,18 @@ static int declaration(Parser *p) {
     return 0;
   return -1;
 }
-static void define_name(Parser *p, int kind, char *name) {
+static void define_name(Parser *p, int kind, Obj *name) {
   if (p->scope && (kind == 0 || kind == 1))
     p->code->ins[p->scope - 1].op = OP_ENTER;
-  emit(p, kind < 0 ? OP_STORE : OP_DEF, kind, name);
+  emit_name(p, kind < 0 ? OP_STORE : OP_DEF, kind, name);
   op(p, OP_POP);
 }
-static void predeclare(Parser *p, char *name) {
+static void predeclare(Parser *p, Obj *name) {
   emit(p, OP_UNDEF, 1, NULL);
   define_name(p, 3, name);
   p->hoist += 3;
 }
-static void bindings(Parser *p, int kind, char *name) {
+static void bindings(Parser *p, int kind, Obj *name) {
   for (;;) {
     bool infer = kind == 1 && !is(p, ":");
     Type type = annotation(p, false);
@@ -912,16 +957,17 @@ static void loop_body(Parser *p, int next, bool post) {
   link_jumps(p, loop.breaks, p->code->count);
   p->loop = loop.outer;
 }
-static void for_each(Parser *p, int kind, char *name, bool values) {
+static void for_each(Parser *p, int kind, Obj *name, bool values) {
+  Obj *items = share(p, "#items", 6), *index = share(p, "#index", 6);
   if (kind == 2)
     predeclare(p, name);
   expr(p, 1);
   expect(p, ")");
   op(p, values ? OP_REQUIRE_ARRAY : OP_KEYS);
-  define_name(p, 0, "#items");
+  define_name(p, 0, items);
   op(p, OP_NUM);
   last(p)->n = 0;
-  define_name(p, 0, "#index");
+  define_name(p, 0, index);
   bool lexical = kind == 0 || kind == 1;
   int next = p->code->count;
   if (lexical) {
@@ -929,14 +975,14 @@ static void for_each(Parser *p, int kind, char *name, bool values) {
     next = op(p, OP_LEAVE); // Release the previous iteration on continue.
     patch(p, first);
   }
-  emit(p, OP_LOAD, 0, "#index");
-  emit(p, OP_LOAD, 0, "#items");
-  text(p, "length");
+  emit_name(p, OP_LOAD, 0, index);
+  emit_name(p, OP_LOAD, 0, items);
+  emit_key(p, key_name(p->c->length));
   op(p, OP_GET);
   op(p, OP_LT);
   int done = op(p, OP_JF);
-  emit(p, OP_LOAD, 0, "#items");
-  emit(p, OP_UPDATE, 2, "#index");
+  emit_name(p, OP_LOAD, 0, items);
+  emit_name(p, OP_UPDATE, 2, index);
   op(p, OP_GET);
   if (lexical)
     scope(p);
@@ -956,7 +1002,7 @@ static void for_loop(Parser *p) {
   int before_init = p->functions;
   Token save = p->t;
   if (p->t.kind == ID) {
-    char *name = id(p);
+    Obj *name = id(p);
     bool values = eat(p, "of");
     if (values || eat(p, "in")) {
       for_each(p, kind, name, values);
@@ -1013,7 +1059,7 @@ static void statement(Parser *p) {
     body(p);
     leave(p);
   } else if (eat(p, "function")) {
-    char *name = id(p);
+    Obj *name = id(p);
     Signature sig = function(p, name, false, NULL);
     bind_type(p, name, TY_ANY, false)->signature = sig;
     if (p->scope)
@@ -1087,7 +1133,7 @@ static void statement(Parser *p) {
     expect(p, "catch");
     scope(p);
     if (eat(p, "(")) {
-      char *caught = id(p);
+      Obj *caught = id(p);
       bind_type(p, caught, TY_ANY, false);
       define_name(p, 0, caught);
       expect(p, ")");

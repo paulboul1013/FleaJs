@@ -69,27 +69,28 @@ typedef enum {
   OP_RETURN, // catch target i with error pushed
   OP_REQUIRE_ARRAY,
   OP_KEYS,  // object -> array of keys
-  OP_UPDATE // i=+1,-1 prefix or +2,-2 postfix; if s NULL pop base,key else
-            // variable s
+  OP_UPDATE // i=+1,-1 prefix or +2,-2 postfix; without a name pop
+            // base,key
 } Op;
 typedef struct {
   Op op;
   int line;
-  Obj *literal;
+  Obj *literal; // rooted
   int i;
   union {
     double n;
     char *s;
     Code *fn;
   };
-} Ins; // STR i=length, REGEX s=pattern\0flags\0, BOOL i=value, CALL/NEW i=argc
+} Ins; // STR s, i=length or literal, REGEX s=pattern\0flags\0, BOOL i=value,
+       // CALL/NEW i=argc, LOAD/STORE/DEF/UPDATE literal=variable name
 struct Code {
   Code *next, *owner;
   size_t refs;
   bool needs_arguments, needs_name;
   Ins *ins;
   int count, cap;
-  char *name, **params;
+  Obj *name, **params; // rooted
   int argc;
   bool arrow, script;
   void *strings;

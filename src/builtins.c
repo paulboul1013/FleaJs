@@ -32,10 +32,6 @@ static V constructor(Ctx *c, const char *name, Native f, V proto) {
   install(c, proto, "constructor", fn);
   return fn;
 }
-static const char *index_key(char buf[32], int i) {
-  snprintf(buf, 32, "%d", i);
-  return buf;
-}
 static int length(Ctx *c, V v) {
   double x = tonumber(c, get(c, v, "length"));
   if (x > INT_MAX) {
@@ -72,20 +68,19 @@ FN(obj_string) {
 }
 FN(has_own) {
   UNUSED();
-  V k = property_key(c, ARG(0));
-  return boolean(self.tag == OBJ && k.tag == STR && own(self, k.o->str));
+  Key k = value_key(c, ARG(0));
+  return boolean(k.bits && own_key(self, k));
 }
 FN(keys) {
   UNUSED();
   if (ARG(0).tag != OBJ)
     return JS_ThrowTypeError(c, "expected object");
   V out = array(c);
-  char key[32];
   int j = 0;
   for (int i = 0; i < a[0].o->count && !c->failed; i++) {
     Prop *p = &a[0].o->props[i];
-    if (!p->hidden && p->key)
-      put(c, out, index_key(key, j++), key_text(c, p->key));
+    if (!p->hidden)
+      put_key(c, out, index_key(c, j++), key_string(c, p->key));
   }
   return out;
 }
@@ -93,17 +88,17 @@ FN(define_property) {
   UNUSED();
   if (n < 3 || a[0].tag != OBJ || a[2].tag != OBJ)
     return JS_ThrowTypeError(c, "invalid property descriptor");
-  V k = property_key(c, a[1]), d = a[2];
-  V getter = get(c, d, "get"), setter = get(c, d, "set"),
+  Key k = value_key(c, a[1]);
+  V d = a[2], getter = get(c, d, "get"), setter = get(c, d, "set"),
     value = get(c, d, "value");
   bool hidden = !truth(get(c, d, "enumerable"));
-  if (c->failed || k.tag != STR)
+  if (c->failed)
     return JS_EXCEPTION;
   if ((getter.tag != UNDEF && !callable(getter)) ||
       (setter.tag != UNDEF && !callable(setter)) ||
-      ((own(d, "get") || own(d, "set")) && own(d, "value")))
+      ((own(c, d, "get") || own(c, d, "set")) && own(c, d, "value")))
     return JS_ThrowTypeError(c, "invalid accessor");
-  Prop *p = define(c, a[0], k.o->str);
+  Prop *p = define_key(c, a[0], k);
   if (!p)
     return JS_EXCEPTION;
   p->get = getter;
@@ -124,14 +119,13 @@ FN(fn_apply) {
   if (args.tag != OBJ)
     return JS_ThrowTypeError(c, "expected array-like arguments");
   int len = length(c, args);
-  char key[32];
   if ((size_t)len > SIZE_MAX / sizeof(V))
     return JS_ThrowOutOfMemory(c);
   V *values = len ? mem(c, NULL, sizeof(V) * (size_t)len) : NULL;
   if (len && !values)
     return JS_EXCEPTION;
   for (int i = 0; i < len && !c->failed && tick(c); i++)
-    values[i] = get(c, args, index_key(key, i));
+    values[i] = get_key(c, args, index_key(c, i));
   V result = c->failed ? JS_EXCEPTION : call(c, self, ARG(0), len, values);
   if (values)
     mem(c, values, 0);
@@ -141,12 +135,11 @@ FN(fn_apply) {
 FN(arr_new) {
   UNUSED();
   V out = array(c);
-  char key[32];
   if (n == 1 && a[0].tag == NUM)
     put(c, out, "length", a[0]);
   else
     for (int i = 0; i < n && !c->failed; i++)
-      put(c, out, index_key(key, i), a[i]);
+      put_key(c, out, index_key(c, i), a[i]);
   return out;
 }
 FN(is_array) {
@@ -155,21 +148,19 @@ FN(is_array) {
 }
 FN(push) {
   int len = length(c, self);
-  char key[32];
   if (n > INT_MAX - len)
     return JS_ThrowTypeError(c, "array too long");
   for (int i = 0; i < n && !c->failed; i++)
-    put(c, self, index_key(key, len++), a[i]);
+    put_key(c, self, index_key(c, len++), a[i]);
   put(c, self, "length", num(len));
   return num(len);
 }
 FN(pop) {
   UNUSED();
   int len = length(c, self);
-  char key[32];
   if (!len)
     return JS_UNDEFINED;
-  V result = get(c, self, index_key(key, len - 1));
+  V result = get_key(c, self, index_key(c, len - 1));
   put(c, self, "length", num(len - 1));
   return result;
 }
@@ -177,16 +168,14 @@ FN(arr_slice) {
   int len = length(c, self), start = relative(tonumber(c, ARG(0)), len);
   int end = ARG(1).tag == UNDEF ? len : relative(tonumber(c, a[1]), len);
   V out = array(c);
-  char key[32], dest[32];
   for (int i = start; i < end && !c->failed && tick(c); i++)
-    put(c, out, index_key(dest, i - start), get(c, self, index_key(key, i)));
+    put_key(c, out, index_key(c, i - start), get_key(c, self, index_key(c, i)));
   return out;
 }
 FN(arr_index) {
   int len = length(c, self), start = relative(tonumber(c, ARG(1)), len);
-  char key[32];
   for (int i = start; i < len && !c->failed && tick(c); i++)
-    if (equal(get(c, self, index_key(key, i)), ARG(0)))
+    if (equal(get_key(c, self, index_key(c, i)), ARG(0)))
       return num(i);
   return num(-1);
 }
@@ -195,13 +184,12 @@ static V iterate(Ctx *c, V self, int n, V *a, enum Action action) {
   if (!callable(ARG(0)))
     return JS_ThrowTypeError(c, "callback required");
   int len = length(c, self), j = 0;
-  char key[32];
   V out = action == REDUCE ? ARG(1) : action == EACH ? JS_UNDEFINED : array(c);
   bool initialized = n > 1;
   for (int i = 0; i < len && !c->failed && tick(c); i++) {
-    if (self.tag == OBJ && !own(self, index_key(key, i)))
+    if (self.tag == OBJ && !own_key(self, index_key(c, i)))
       continue;
-    V item = get(c, self, index_key(key, i));
+    V item = get_key(c, self, index_key(c, i));
     if (action == REDUCE && !initialized) {
       out = item;
       initialized = true;
@@ -215,9 +203,9 @@ static V iterate(Ctx *c, V self, int n, V *a, enum Action action) {
     if (action == REDUCE)
       out = v;
     if (action == MAP)
-      put(c, out, index_key(key, i), v);
+      put_key(c, out, index_key(c, i), v);
     if (action == FILTER && truth(v))
-      put(c, out, index_key(key, j++), item);
+      put_key(c, out, index_key(c, j++), item);
   }
   if (action == MAP)
     put(c, out, "length", num(len));
@@ -263,12 +251,11 @@ static V finish(Ctx *c, Buffer *b) {
 FN(join) {
   Buffer b = {0};
   int len = length(c, self);
-  char key[32];
   V sep = ARG(0).tag == UNDEF ? str(c, ",") : tostring(c, a[0]);
   for (int i = 0; i < len && !c->failed && tick(c); i++) {
     if (i)
       append(c, &b, sep);
-    V item = get(c, self, index_key(key, i));
+    V item = get_key(c, self, index_key(c, i));
     if (item.tag != NIL && item.tag != UNDEF && !equal(item, self))
       append(c, &b, tostring(c, item));
   }
@@ -347,7 +334,7 @@ FN(split) {
   V s = tostring(c, self), sep = ARG(0);
   if (s.tag != STR)
     return JS_EXCEPTION;
-  if (sep.tag == OBJ && own(sep, "source") && own(sep, "exec"))
+  if (sep.tag == OBJ && own(c, sep, "source") && own(c, sep, "exec"))
     return regex_split(c, s, sep);
   V out = array(c);
   if (sep.tag == UNDEF) {
@@ -358,24 +345,24 @@ FN(split) {
   if (sep.tag != STR)
     return JS_EXCEPTION;
   size_t start = 0, len = s.o->len, width = sep.o->len;
-  char key[32];
   int count = 0;
   if (!width) {
     Units u = units(s);
     while ((u.p < u.end || u.low) && !c->failed && tick(c))
-      put(c, out, index_key(key, count++), take_units(c, &u, 1));
+      put_key(c, out, index_key(c, count++), take_units(c, &u, 1));
     return out;
   }
   for (size_t i = 0; i < len && !c->failed && tick(c);) {
     if (width <= len - i && !memcmp(s.o->str + i, sep.o->str, width)) {
-      put(c, out, index_key(key, count++),
-          string(c, s.o->str + start, i - start));
+      put_key(c, out, index_key(c, count++),
+              string(c, s.o->str + start, i - start));
       i += width;
       start = i;
     } else
       i++;
   }
-  put(c, out, index_key(key, count), string(c, s.o->str + start, len - start));
+  put_key(c, out, index_key(c, count),
+          string(c, s.o->str + start, len - start));
   return out;
 }
 static V change_case(Ctx *c, V self, int (*convert)(int)) {

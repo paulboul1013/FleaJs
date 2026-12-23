@@ -17,6 +17,18 @@ static JSValue echo(JSContext *c, JSValue self, int argc, JSValue *args) {
   (void)self;
   return argc ? JS_DupValue(c, args[0]) : JS_UNDEFINED;
 }
+// Bytes still held after a script ran and everything unused was collected.
+static long long growth(JSRuntime *rt, JSContext *c, const char *script) {
+  JSMemoryUsage before, after;
+  flea_gc(c);
+  JS_ComputeMemoryUsage(rt, &before);
+  JS_FreeValue(c, eval(c, script));
+  // The script's own code goes one collection after its last closure.
+  flea_gc(c);
+  flea_gc(c);
+  JS_ComputeMemoryUsage(rt, &after);
+  return (long long)(after.malloc_size - before.malloc_size);
+}
 static int cancel(JSRuntime *rt, void *opaque) {
   (void)rt;
   int *calls = opaque;
@@ -95,6 +107,46 @@ int main(void) {
   v = JS_Call(c, fn, JS_UNDEFINED, 0, NULL);
   CHECK(JS_IsNumber(v) && v.n == 42);
   JS_FreeValue(c, fn);
+  // Objects share each name, so its length is paid for once, not per object.
+  JS_FreeValue(c, eval(c, "var kept = null;"));
+  const char *few = "kept = []; for (var i=0; i<1000; i++) kept[i] = {k: i};",
+             *many =
+                 "kept = []; for (var i=0; i<1000; i++)"
+                 "  kept[i] = {a_property_name_of_forty_characters_long: i};";
+  long long small = growth(rt, c, few);
+  JS_FreeValue(c, eval(c, "kept = null;"));
+  long long large = growth(rt, c, many);
+  JS_FreeValue(c, eval(c, "kept = null;"));
+  CHECK(small > 0 && large - small < 1000);
+  // Array indices are not names: their digits cost nothing.
+  small = growth(rt, c, "kept = {}; for (var i=0; i<1000; i++) kept[i] = i;");
+  JS_FreeValue(c, eval(c, "kept = null;"));
+  large = growth(rt, c,
+                 "kept = {}; for (var i=0; i<1000; i++)"
+                 "  kept[4000000000 + i] = i;");
+  JS_FreeValue(c, eval(c, "kept = null;"));
+  CHECK(small > 0 && large == small);
+  // A name goes away with its last user, along with the room made for it.
+  CHECK(growth(rt, c,
+               "(function(){ var o = {};"
+               "for (var i=0; i<20000; i++) o['name' + String(i)] = i;"
+               "for (var k in o) if (o[k] !== Number(k.slice(4)))"
+               "  throw new Error(k); })()") == 0);
+  // The host and scripts reach one property by the same text.
+  JSValue shared = eval(c, "kept = {type: 'click', 7: 'seven'}; kept");
+  JSValue seen = JS_GetPropertyStr(c, shared, "type");
+  CHECK(JS_IsString(seen));
+  JS_FreeValue(c, seen);
+  seen = JS_GetPropertyStr(c, shared, "7");
+  CHECK(JS_IsString(seen));
+  JS_FreeValue(c, seen);
+  CHECK(JS_IsUndefined(JS_GetPropertyStr(c, shared, "never_mentioned")));
+  CHECK(JS_SetPropertyStr(c, shared, "8", JS_NewInt32(c, 80)) >= 0);
+  CHECK(JS_SetPropertyUint32(c, shared, 9, JS_NewInt32(c, 90)) >= 0);
+  CHECK(JS_SetPropertyStr(c, shared, "a\xc0\x80z", JS_NewInt32(c, 100)) >= 0);
+  JS_FreeValue(c, shared);
+  CHECK(eval(c, "kept[8] + kept['9'] + kept['a\\0z']").n == 270);
+  JS_FreeValue(c, eval(c, "kept = null;"));
   // A large live heap must not turn every host call into a full collection.
   JS_FreeValue(c, eval(c, "var big = [];"
                           "for (var i=0; i<30000; i++) big[i] = {v: i};"));

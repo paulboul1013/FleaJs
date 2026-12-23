@@ -24,6 +24,8 @@ void *mem(Ctx *c, void *p, size_t n) {
       (rt->used > rt->limit || bytes - prev > rt->limit - rt->used))
     goto oom;
   Header *h = realloc(old, bytes);
+  if (!h && bytes <= prev)
+    return p; // still valid, only larger than asked
   if (!h)
     goto oom;
   rt->used = rt->used - prev + bytes;
@@ -97,23 +99,32 @@ static void mark(Obj **work, V v) {
   *work = v.o;
 }
 static void sweep(Ctx *c) {
-  Obj **p = &c->objects;
+  Obj **p = &c->objects, *names = NULL;
+  size_t name_count = 0;
   while (*p) {
     Obj *o = *p;
     if (o->marked) {
       o->marked = false;
+      if (o->interned) {
+        o->gray = names;
+        names = o;
+        name_count++;
+      }
       p = &o->next;
       continue;
     }
     *p = o->next;
-    for (int i = 0; i < o->count; i++)
-      mem(c, o->props[i].key, 0);
     mem(c, o->slots, 0);
     mem(c, o->props, 0);
     if (o->code)
       o->code->owner->refs--;
     mem(c, o, 0);
   }
+  keep_names(c, names, name_count);
+}
+static void mark_key(Key key) {
+  if (!is_index(key))
+    key_name(key)->marked = true;
 }
 // Host entry boundaries are safe points. During callbacks a suspended
 // interpreter may still own unrooted temporaries.
@@ -140,6 +151,7 @@ void collect(Ctx *c, Obj *boundary, V *stack, int sp) {
                c->bool_proto,   c->error,          c->oom};
   for (size_t i = 0; i < sizeof fixed / sizeof *fixed; i++)
     mark(&work, fixed[i]);
+  mark_key(c->length);
   for (Obj *o = c->objects; o; o = o->next)
     if (o->roots)
       mark(&work, (V){.tag = OBJ, .o = o});
@@ -151,6 +163,7 @@ void collect(Ctx *c, Obj *boundary, V *stack, int sp) {
     mark(&work, o->self);
     for (int i = 0; i < o->count; i++) {
       Prop *p = o->props + i;
+      mark_key(p->key);
       mark(&work, p->value);
       mark(&work, p->get);
       mark(&work, p->set);
@@ -182,6 +195,7 @@ Ctx *flea_new_context(JSRuntime *r, FleaMode mode) {
   r->ctx = c;
   c->rt = r;
   c->compat = mode == FLEA_COMPAT;
+  c->length = make_key(c, "length");
   c->oom = str(c, "InternalError: out of memory");
   c->object_proto = object(c, JS_NULL);
   c->global = object(c, c->object_proto);
@@ -221,6 +235,7 @@ void JS_FreeContext(Ctx *c) {
     free_code(c, code);
   }
   sweep(c);
+  mem(c, c->names, 0);
   c->rt->ctx = NULL;
   free(c);
 }
@@ -234,10 +249,10 @@ static V errorv(Ctx *c, const char *kind, const char *fmt, va_list ap) {
     return JS_EXCEPTION;
   char buf[768];
   vsnprintf(buf, sizeof buf, fmt, ap);
-  Prop *ctor = own(c->global, kind);
+  Prop *ctor = own(c, c->global, kind);
   if (!ctor)
-    ctor = own(c->global, "Error");
-  Prop *proto = ctor ? own(ctor->value, "prototype") : NULL;
+    ctor = own(c, c->global, "Error");
+  Prop *proto = ctor ? own(c, ctor->value, "prototype") : NULL;
   V e = object(c, proto ? proto->value : c->object_proto);
   put(c, e, "name", str(c, kind));
   put(c, e, "message", str(c, buf));
@@ -312,9 +327,10 @@ int JS_SetPropertyStr(Ctx *c, V v, const char *key, V x) {
   return ret;
 }
 int JS_SetPropertyUint32(Ctx *c, V v, uint32_t i, V x) {
-  char buf[32];
-  snprintf(buf, sizeof buf, "%u", i);
-  return JS_SetPropertyStr(c, v, buf, x);
+  Key key = index_key(c, i);
+  int ret = key.bits ? put_key(c, v, key, x) : -1;
+  JS_FreeValue(c, x);
+  return ret;
 }
 V JS_Call(Ctx *c, V fn, V self, int argc, V *args) {
   if (c->rt->used > c->entry)

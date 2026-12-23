@@ -1,5 +1,4 @@
 #include "code.h"
-#include <stdio.h>
 #include <string.h>
 
 static V scope(Ctx *c, V outer) {
@@ -8,18 +7,23 @@ static V scope(Ctx *c, V outer) {
     v.o->env = outer;
   return v;
 }
-static V resolve(Ctx *c, V env, const char *name) {
+static V resolve(Ctx *c, V env, Key name) {
   for (V v = env; v.tag == OBJ; v = v.o->env)
-    if (own(v, name))
+    if (own_key(v, name))
       return v;
   return lookup(c, c->global, name) ? c->global : JS_UNDEFINED;
 }
+static Prop *variable(Ctx *c, V env, Key name) {
+  for (V v = env; v.tag == OBJ; v = v.o->env) {
+    Prop *p = own_key(v, name);
+    if (p)
+      return p;
+  }
+  return lookup(c, c->global, name);
+}
 static void append(Ctx *c, V a, V x) {
-  if (a.tag != OBJ)
-    return;
-  char key[32];
-  snprintf(key, sizeof key, "%zu", a.o->len);
-  put(c, a, key, x);
+  if (a.tag == OBJ)
+    put_key(c, a, index_key(c, a.o->len), x);
 }
 static V closure(Ctx *c, Code *code, V env, V self) {
   V fn = object(c, c->function_proto);
@@ -41,7 +45,7 @@ static V closure(Ctx *c, Code *code, V env, V self) {
   }
   put(c, fn, "length", num(code->argc));
   if (code->name)
-    put(c, fn, "name", str(c, code->name));
+    put(c, fn, "name", (V){.tag = STR, .o = code->name});
   return fn;
 }
 V call(Ctx *c, V fn, V self, int argc, V *args) {
@@ -84,7 +88,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
   if (!code->script) {
     env = scope(c, parent);
     if (code->needs_name)
-      put(c, env, code->name, fn);
+      put_key(c, env, name_key(code->name), fn);
     if (!code->arrow && code->needs_arguments) {
       V arguments = array(c);
       for (int i = 0; i < argc && !c->failed; i++)
@@ -92,7 +96,8 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       put(c, env, "arguments", arguments);
     }
     for (int i = 0; i < code->argc; i++)
-      put(c, env, code->params[i], i < argc ? args[i] : JS_UNDEFINED);
+      put_key(c, env, name_key(code->params[i]),
+              i < argc ? args[i] : JS_UNDEFINED);
   }
   V local = env, result = JS_UNDEFINED;
   int pc = 0, sp = 0, hp = 0, cap = 32, hcap = 0;
@@ -133,7 +138,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     }
     Ins in = code->ins[pc++];
     int n = in.i;
-    V a, b, k, x;
+    V a, b, x;
     switch (in.op) {
     case OP_UNDEF:
       PUSH(JS_UNDEFINED);
@@ -171,7 +176,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       a = scope(c, env.o->env);
       for (int i = 0; i < env.o->count && !c->failed; i++) {
         Prop *binding = &env.o->props[i];
-        put(c, a, binding->key, binding->value);
+        put_key(c, a, binding->key, binding->value);
       }
       env = a;
       break;
@@ -187,27 +192,31 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       PUSH(a);
       PUSH(b);
       break;
-    case OP_LOAD:
-      a = resolve(c, env, in.s);
-      if (a.tag == UNDEF && !n)
-        fail(c, "ReferenceError", "%s is not defined", in.s);
-      PUSH(a.tag == UNDEF ? JS_UNDEFINED : get(c, a, in.s));
+    case OP_LOAD: {
+      Prop *p = variable(c, env, name_key(in.literal));
+      if (!p && !n)
+        fail(c, "ReferenceError", "%s is not defined", in.literal->str);
+      // Only the global object can hold a getter.
+      PUSH(!p                  ? JS_UNDEFINED
+           : p->get.tag == OBJ ? call(c, p->get, c->global, 0, NULL)
+                               : p->value);
       break;
+    }
     case OP_STORE:
-      a = resolve(c, env, in.s);
+      a = resolve(c, env, name_key(in.literal));
       if (a.tag == UNDEF && !c->compat)
-        fail(c, "ReferenceError", "%s is not defined", in.s);
+        fail(c, "ReferenceError", "%s is not defined", in.literal->str);
       else
-        put(c, a.tag == UNDEF ? c->global : a, in.s, TOP);
+        put_key(c, a.tag == UNDEF ? c->global : a, name_key(in.literal), TOP);
       break;
     case OP_DEF: {
       a = n >= 2 ? local : env;
-      if (n == 3 && own(a, in.s))
+      if (n == 3 && own_key(a, name_key(in.literal)))
         break;
-      Prop *p = define(c, a, in.s);
+      Prop *p = define_key(c, a, name_key(in.literal));
       if (p) {
         if (p->constant)
-          JS_ThrowTypeError(c, "constant '%s' redeclared", in.s);
+          JS_ThrowTypeError(c, "constant '%s' redeclared", in.literal->str);
         else {
           p->value = TOP;
           p->constant = n == 1;
@@ -224,39 +233,24 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     case OP_GET:
     case OP_METHOD:
     case OP_DEL: {
-      char index[16];
-      k = POP();
-      const char *key;
-      if (k.tag == NUM && k.n >= 0 && k.n < UINT32_MAX &&
-          k.n == (uint32_t)k.n) {
-        unsigned i = (unsigned)k.n;
-        char *end = index + sizeof index;
-        *--end = 0;
-        do {
-          *--end = (char)('0' + i % 10);
-          i /= 10;
-        } while (i);
-        key = end;
-      } else {
-        k = property_key(c, k);
-        if (k.tag != STR)
-          break;
-        key = k.o->str;
-      }
+      Key key = value_key(c, POP());
+      if (!key.bits)
+        break;
       a = POP();
       if (in.op == OP_METHOD)
         PUSH(a);
-      PUSH(in.op == OP_DEL ? boolean(del(c, a, key)) : get(c, a, key));
+      PUSH(in.op == OP_DEL ? boolean(del(c, a, key)) : get_key(c, a, key));
       break;
     }
-    case OP_SET:
+    case OP_SET: {
       x = POP();
-      k = property_key(c, POP());
+      Key key = value_key(c, POP());
       a = POP();
-      if (k.tag == STR)
-        put(c, a, k.o->str, x);
+      if (key.bits)
+        put_key(c, a, key, x);
       PUSH(x);
       break;
+    }
     case OP_DUP:
       PUSH(TOP);
       break;
@@ -376,28 +370,28 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
         for (int i = 0; i < a.o->count && !c->failed; i++) {
           Prop *p = &a.o->props[i];
           if (!p->hidden)
-            append(c, b, key_text(c, p->key));
+            append(c, b, key_string(c, p->key));
         }
       PUSH(b);
       break;
     case OP_UPDATE: {
-      const char *key = in.s;
-      if (key)
+      Key key;
+      if (in.literal) {
+        key = name_key(in.literal);
         a = resolve(c, env, key);
-      else {
-        k = property_key(c, POP());
+      } else {
+        key = value_key(c, POP());
         a = POP();
-        if (k.tag != STR)
+        if (!key.bits)
           break;
-        key = k.o->str;
       }
-      b = get(c, a, key);
+      b = get_key(c, a, key);
       if (b.tag != NUM)
         b = unary(c, OP_PLUS, b, in.line);
       if (b.tag != NUM)
         break;
       x = num(b.n + (n > 0 ? 1 : -1));
-      put(c, a, key, x);
+      put_key(c, a, key, x);
       PUSH(n == 2 || n == -2 ? b : x);
       break;
     }

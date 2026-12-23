@@ -141,25 +141,23 @@ static V read_value(Reader *r, int depth) {
       return out;
     size_t index = 0;
     do {
-      V key = JS_UNDEFINED;
+      Key key = NO_KEY;
       if (!list) {
         ws(r);
         if (!take(r, '"'))
           return invalid(c);
-        key = property_key(c, read_string(r));
+        key = value_key(c, read_string(r));
         ws(r);
-        if (key.tag != STR || !take(r, ':'))
+        if (!key.bits || !take(r, ':'))
           return invalid(c);
       }
       V val = read_value(r, depth + 1);
       if (c->failed)
         return JS_EXCEPTION;
       if (list) {
-        char k[32];
-        snprintf(k, sizeof k, "%zu", index++);
-        put(c, out, k, val);
+        put_key(c, out, index_key(c, index++), val);
       } else {
-        Prop *p = define(c, out, key.o->str);
+        Prop *p = define_key(c, out, key);
         if (!p)
           return JS_EXCEPTION;
         p->value = val;
@@ -258,12 +256,10 @@ static void encode(Buf *b, V v, Obj **path, int depth) {
     size_t count = list ? v.o->len : (size_t)v.o->count;
     bool comma = false;
     for (size_t i = 0; i < count && !c->failed; i++) {
-      char k[32];
-      const char *key;
-      if (list) {
-        snprintf(k, sizeof k, "%zu", i);
-        key = k;
-      } else {
+      Key key;
+      if (list)
+        key = index_key(c, i);
+      else {
         if (i >= (size_t)v.o->count || v.o->props[i].hidden)
           continue;
         key = v.o->props[i].key;
@@ -273,16 +269,19 @@ static void encode(Buf *b, V v, Obj **path, int depth) {
       if (comma)
         byte(b, ',');
       if (!list) {
-        if (strchr(key, 0xc0)) {
-          V text = key_text(c, key);
+        if (is_index(key)) {
+          char buf[KEY_CHARS];
+          const char *digits = key_chars(key, buf);
+          quote(b, digits, strlen(digits));
+        } else {
+          V text = key_string(c, key);
           if (text.tag != STR)
             return;
           quote(b, text.o->str, text.o->len);
-        } else
-          quote(b, key, strlen(key));
+        }
         byte(b, ':');
       }
-      V child = get(c, v, key);
+      V child = get_key(c, v, key);
       if (!list && omit(child)) {
         b->len = mark;
         continue;
@@ -626,9 +625,7 @@ static bool find_match(Regex *r, size_t from) {
 static void push(Ctx *c, V list, V v) {
   if (c->failed || list.tag != OBJ)
     return;
-  char key[32];
-  snprintf(key, sizeof key, "%zu", list.o->len);
-  put(c, list, key, v);
+  put_key(c, list, index_key(c, list.o->len), v);
 }
 static void captures(Regex *r, V list, int start) {
   for (int i = start; i < r->groups && !r->c->failed; i++) {
