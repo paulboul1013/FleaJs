@@ -72,6 +72,26 @@ delete mixed.b; delete mixed[9]; mixed.b=2; mixed.a=2; mixed[9]=2;
 check(Object.keys(mixed).join()==="0,9,10,4294967294,a,01,-1,b");
 let sparse=[]; sparse[3]=1; sparse.x=1; sparse[1]=1;
 check(Object.keys(sparse).join()==="1,3,x");
+// Every way of adding an element moves the length.
+let grown=[1,2,3];
+Object.defineProperty(grown, 5, {value:6, enumerable:true, configurable:true});
+check(grown.length===6 && grown.push(7)===7 && grown[6]===7 && grown[5]===6);
+Object.defineProperty(grown, "8", {get:function(){return 9;}, configurable:true});
+check(grown.length===9 && JSON.stringify(grown)==="[1,2,3,null,null,6,7,null,9]");
+Object.defineProperty(grown, 1, {value:0, enumerable:true});
+Object.defineProperty(grown, "4294967295", {value:0});
+check(grown.length===9 && grown[1]===0);
+grown.length=5; check(grown[5]===undefined && !(8 in grown));
+Object.defineProperty(grown, "length", {value:2});
+check(grown.length===2 && Object.keys(grown).join()==="0,1");
+Object.defineProperty(grown, "length", {value:4, enumerable:false});
+Object.defineProperty(grown, "length", {});
+check(grown.length===4 && grown[2]===undefined);
+let lengthErrors=[];
+for (const bad of [{value:-1}, {value:1, enumerable:true}, {get:function(){return 1;}}, {set:undefined}])
+  try { Object.defineProperty(grown, "length", bad); } catch(e) { lengthErrors.push(e.name); }
+check(lengthErrors.join()==="RangeError,TypeError,TypeError,TypeError");
+check(grown.length===4 && Object.keys(grown).join()==="0,1");
 Object.defineProperty(box, "la"+"zy", {get:function(){return this.name+1;}});
 check(box.lazy===5 && "text"["length"]===4 && "text"["1"]==="e" && "text"[1]==="e");
 let wide={}; for (let i=0;i<40;i++) { wide["k"+String(i)]=i; wide[i]=-i; }

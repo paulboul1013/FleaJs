@@ -87,10 +87,19 @@ FN(define_property) {
   bool hidden = !truth(get(c, d, "enumerable"));
   if (c->failed)
     return JS_EXCEPTION;
+  bool accessor = own(c, d, "get") || own(c, d, "set");
   if ((getter.tag != UNDEF && !callable(getter)) ||
       (setter.tag != UNDEF && !callable(setter)) ||
-      ((own(c, d, "get") || own(c, d, "set")) && own(c, d, "value")))
+      (accessor && own(c, d, "value")))
     return JS_ThrowTypeError(c, "invalid accessor");
+  // An array keeps its length outside its properties.
+  if (a[0].o->array && k.bits == c->length.bits) {
+    if (accessor || !hidden)
+      return JS_ThrowTypeError(c, "cannot redefine 'length'");
+    if (own(c, d, "value"))
+      put_key(c, a[0], k, value);
+    return c->failed ? JS_EXCEPTION : a[0];
+  }
   Prop *p = define_key(c, a[0], k);
   if (!p)
     return JS_EXCEPTION;

@@ -190,6 +190,8 @@ Prop *define_key(Ctx *c, V v, Key key) {
   *p = (Prop){.key = key};
   if (o->slots)
     o->slots[slot(o, key)] = o->count;
+  if (o->array && is_index(key) && key_index(key) >= o->len)
+    o->len = (size_t)key_index(key) + 1;
   return p;
 }
 Prop *define(Ctx *c, V v, const char *name) {
@@ -360,8 +362,6 @@ int put_key(Ctx *c, V v, Key key, V x) {
   if (!p)
     return -1;
   p->value = x;
-  if (o->array && is_index(key) && key_index(key) >= o->len)
-    o->len = (size_t)key_index(key) + 1;
   return 1;
 }
 int put(Ctx *c, V v, const char *name, V x) {
