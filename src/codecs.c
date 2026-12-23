@@ -310,7 +310,10 @@ static V stringify(Ctx *c, V v) {
 V JS_JSONStringify(Ctx *c, V v, V replacer, V space) {
   (void)replacer;
   (void)space;
-  return root(stringify(c, v));
+  c->depth++; // getters must not collect what this call still uses
+  v = stringify(c, v);
+  c->depth--;
+  return root(v);
 }
 static V js_stringify(Ctx *c, V self, int n, V *a) {
   (void)self;

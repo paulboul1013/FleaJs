@@ -147,6 +147,27 @@ int main(void) {
   JS_FreeValue(c, shared);
   CHECK(eval(c, "kept[8] + kept['9'] + kept['a\\0z']").n == 270);
   JS_FreeValue(c, eval(c, "kept = null;"));
+  // Getters may collect while the host's own stringify call is still walking
+  // the keys they deleted and the objects they returned.
+#define CHURN "for (var i=0; i<20000; i++) ({i: i});"
+  v = eval(c, "(function(){ var o = {};"
+              "function slow(){ " CHURN " return 1; }"
+              "Object.defineProperty(o, 'first', {enumerable: true,"
+              "  get: function(){ delete o['gone' + String(1)]; " CHURN
+              "    var made = {inner: {}}; made['y' + String(1)] = 2;"
+              "    Object.defineProperty(made.inner, 'x',"
+              "      {enumerable: true, get: slow});"
+              "    return made; }});"
+              "o['gone' + String(1)] = 1; o.last = 3; return o; })()");
+  CHECK(!JS_IsException(v));
+  JSValue json = JS_JSONStringify(c, v, JS_UNDEFINED, JS_UNDEFINED);
+  message = JS_ToCString(c, json);
+  CHECK(message &&
+        !strcmp(message,
+                "{\"first\":{\"inner\":{\"x\":1},\"y1\":2},\"last\":3}"));
+  JS_FreeCString(c, message);
+  JS_FreeValue(c, json);
+  JS_FreeValue(c, v);
   // A large live heap must not turn every host call into a full collection.
   JS_FreeValue(c, eval(c, "var big = [];"
                           "for (var i=0; i<30000; i++) big[i] = {v: i};"));
