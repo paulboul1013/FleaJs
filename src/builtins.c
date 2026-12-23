@@ -24,10 +24,17 @@ void install(Ctx *c, V obj, const char *key, V value) {
     p->value = value;
   }
 }
+// For what no script may change.
+static void install_fixed(Ctx *c, V obj, const char *key, V value) {
+  install(c, obj, key, value);
+  Prop *p = own(c, obj, key);
+  if (p)
+    p->readonly = p->fixed = true;
+}
 static V constructor(Ctx *c, const char *name, Native f, V proto) {
   V fn = native(c, f, name);
   install(c, c->global, name, fn);
-  install(c, fn, "prototype", proto);
+  install_fixed(c, fn, "prototype", proto);
   install(c, proto, "constructor", fn);
   return fn;
 }
@@ -49,16 +56,146 @@ static int relative(double x, int len) {
 }
 bool callable(V v) { return v.tag == OBJ && (v.o->native || v.o->code); }
 
+static V box_new(Ctx *c, V v) {
+  V box = object(c, prototype(c, v));
+  if (box.tag == OBJ) {
+    box.o->kind = BOX_OBJECT;
+    box.o->self = v;
+  }
+  return box;
+}
 FN(obj_new) {
   UNUSED();
-  return ARG(0).tag == OBJ ? a[0] : object(c, c->object_proto);
+  V v = ARG(0);
+  return v.tag == UNDEF || v.tag == NIL ? object(c, c->object_proto)
+         : v.tag == OBJ                 ? v
+                                        : box_new(c, v);
+}
+// One entry of a property descriptor, which may leave it out.
+typedef struct {
+  bool given;
+  V value;
+} Entry;
+static Entry entry(Ctx *c, V descriptor, const char *name) {
+  Key key = find_key(c, name);
+  bool given = key.bits && !c->failed && has_key(c, descriptor, key);
+  return (Entry){given, given ? get_key(c, descriptor, key) : JS_UNDEFINED};
+}
+static bool same_value(V a, V b) {
+  if (a.tag == NUM && b.tag == NUM && (isnan(a.n) || a.n == 0))
+    return isnan(a.n) ? isnan(b.n) : b.n == 0 && !signbit(a.n) == !signbit(b.n);
+  return equal(a, b);
+}
+static V redefined(Ctx *c, Key key) {
+  return JS_ThrowTypeError(c, "cannot redefine '%s'",
+                           key_chars(key, (char[KEY_CHARS]){0}));
+}
+static V define_from(Ctx *c, V o, Key key, V d) {
+  if (d.tag != OBJ)
+    return JS_ThrowTypeError(c, "invalid property descriptor");
+  Entry listed = entry(c, d, "enumerable"), loose = entry(c, d, "configurable"),
+        value = entry(c, d, "value"), writable = entry(c, d, "writable"),
+        get = entry(c, d, "get"), set = entry(c, d, "set");
+  if (c->failed || !key.bits)
+    return JS_EXCEPTION;
+  bool accessor = get.given || set.given, data = value.given || writable.given;
+  if ((get.value.tag != UNDEF && !callable(get.value)) ||
+      (set.value.tag != UNDEF && !callable(set.value)) || (accessor && data))
+    return JS_ThrowTypeError(c, "invalid accessor");
+  bool visible = truth(listed.value), open = truth(loose.value),
+       write = truth(writable.value);
+  Prop *p = own_key(o, key), built_in;
+  bool length = !p && o.o->array && key.bits == c->length.bits;
+  if (!p && has_own_key(c, o, key)) {
+    built_in = (Prop){.value = get_key(c, o, key),
+                      .hidden = !is_index(key),
+                      .readonly = !length || o.o->fixed_length,
+                      .fixed = true};
+    p = &built_in;
+    if (length && value.given)
+      value.value = num(array_length(c, value.value));
+    if (c->failed)
+      return JS_EXCEPTION;
+  }
+  if (!p) {
+    if (o.o->fixed_length && is_index(key) && key_index(key) >= o.o->len)
+      return redefined(c, key);
+    p = define_key(c, o, key);
+    if (!p)
+      return JS_EXCEPTION;
+    p->hidden = p->readonly = p->fixed = true;
+  } else if (p->fixed || p->constant) {
+    bool same = !open && !(listed.given && visible == p->hidden) &&
+                (!accessor || p->accessor) && (!data || !p->accessor) &&
+                (!get.given || same_value(get.value, p->get)) &&
+                (!set.given || same_value(set.value, p->set));
+    if (same && data && (p->readonly || p->constant))
+      same = !write && (!value.given || same_value(value.value, p->value));
+    if (!same)
+      return redefined(c, key);
+  }
+  if (length) {
+    if (value.given)
+      put_key(c, o, key, value.value);
+    o.o->fixed_length |= writable.given && !write;
+    if (value.given && !c->failed && o.o->len != value.value.n)
+      return redefined(c, key); // an element could not be deleted
+    return c->failed ? JS_EXCEPTION : o;
+  }
+  if (accessor || (data && p->accessor)) {
+    if (p->accessor != accessor) {
+      p->value = p->get = p->set = JS_UNDEFINED;
+      p->readonly = !accessor;
+    }
+    p->accessor = accessor;
+  }
+  if (get.given)
+    p->get = get.value;
+  if (set.given)
+    p->set = set.value;
+  if (value.given)
+    p->value = value.value;
+  if (writable.given)
+    p->readonly = !write;
+  if (listed.given)
+    p->hidden = !visible;
+  if (loose.given)
+    p->fixed = !open;
+  return o;
+}
+FN(define_property) {
+  UNUSED();
+  if (ARG(0).tag != OBJ)
+    return JS_ThrowTypeError(c, "expected object");
+  return define_from(c, a[0], value_key(c, ARG(1)), ARG(2));
 }
 FN(create) {
   UNUSED();
-  V p = ARG(0);
-  if (p.tag != NIL && p.tag != OBJ)
+  V p = ARG(0), all = ARG(1);
+  if ((p.tag != NIL && p.tag != OBJ) || all.tag == NIL)
     return JS_ThrowTypeError(c, "invalid prototype");
-  return object(c, p);
+  V out = object(c, p);
+  size_t count = 0;
+  Key *keys = all.tag == UNDEF ? NULL : own_keys(c, all, &count);
+  for (size_t i = 0; i < count && !c->failed; i++)
+    define_from(c, out, keys[i], get_key(c, all, keys[i]));
+  mem(c, keys, 0);
+  return c->failed ? JS_EXCEPTION : out;
+}
+FN(proto_get) {
+  UNUSED();
+  return prototype(c, self);
+}
+FN(proto_set) {
+  UNUSED();
+  V p = ARG(0);
+  if (self.tag != OBJ || (p.tag != OBJ && p.tag != NIL))
+    return JS_UNDEFINED;
+  for (V o = p; o.tag == OBJ; o = o.o->proto)
+    if (o.o == self.o)
+      return JS_ThrowTypeError(c, "cyclic prototype");
+  self.o->proto = p;
+  return JS_UNDEFINED;
 }
 FN(obj_string) {
   UNUSED();
@@ -68,45 +205,13 @@ FN(obj_string) {
 FN(has_own) {
   UNUSED();
   Key k = value_key(c, ARG(0));
-  return boolean(k.bits && own_key(self, k));
+  return boolean(k.bits && has_own_key(c, self, k));
 }
 FN(keys) {
   UNUSED();
-  if (ARG(0).tag != OBJ)
+  if (ARG(0).tag <= NIL)
     return JS_ThrowTypeError(c, "expected object");
   return own_names(c, a[0]);
-}
-FN(define_property) {
-  UNUSED();
-  if (n < 3 || a[0].tag != OBJ || a[2].tag != OBJ)
-    return JS_ThrowTypeError(c, "invalid property descriptor");
-  Key k = value_key(c, a[1]);
-  V d = a[2], getter = get(c, d, "get"), setter = get(c, d, "set"),
-    value = get(c, d, "value");
-  bool hidden = !truth(get(c, d, "enumerable"));
-  if (c->failed)
-    return JS_EXCEPTION;
-  bool accessor = own(c, d, "get") || own(c, d, "set");
-  if ((getter.tag != UNDEF && !callable(getter)) ||
-      (setter.tag != UNDEF && !callable(setter)) ||
-      (accessor && own(c, d, "value")))
-    return JS_ThrowTypeError(c, "invalid accessor");
-  // An array keeps its length outside its properties.
-  if (a[0].o->array && k.bits == c->length.bits) {
-    if (accessor || !hidden)
-      return JS_ThrowTypeError(c, "cannot redefine 'length'");
-    if (own(c, d, "value"))
-      put_key(c, a[0], k, value);
-    return c->failed ? JS_EXCEPTION : a[0];
-  }
-  Prop *p = define_key(c, a[0], k);
-  if (!p)
-    return JS_EXCEPTION;
-  p->get = getter;
-  p->set = setter;
-  p->value = value;
-  p->hidden = hidden;
-  return a[0];
 }
 FN(fn_new) {
   UNUSED();
@@ -147,22 +252,34 @@ FN(is_array) {
   UNUSED();
   return boolean(n && a[0].tag == OBJ && a[0].o->array);
 }
+// Methods that change their object throw in both modes when they cannot.
+static void insist(Ctx *c, int changed) {
+  if (!changed)
+    JS_ThrowTypeError(c, "cannot change a read-only object");
+}
 FN(push) {
   int len = length(c, self);
   if (n > INT_MAX - len)
     return JS_ThrowTypeError(c, "array too long");
   for (int i = 0; i < n && !c->failed; i++)
-    put_key(c, self, index_key(c, len++), a[i]);
-  put(c, self, "length", num(len));
+    insist(c, put_key(c, self, index_key(c, len++), a[i]));
+  if (!c->failed)
+    insist(c, put_key(c, self, c->length, num(len)));
   return num(len);
 }
 FN(pop) {
   UNUSED();
   int len = length(c, self);
-  if (!len)
+  if (!len) {
+    if (!c->failed)
+      insist(c, put_key(c, self, c->length, num(0)));
     return JS_UNDEFINED;
+  }
   V result = get_key(c, self, index_key(c, len - 1));
-  put(c, self, "length", num(len - 1));
+  if (!c->failed)
+    insist(c, del(c, self, index_key(c, len - 1)));
+  if (!c->failed)
+    insist(c, put_key(c, self, c->length, num(len - 1)));
   return result;
 }
 FN(arr_slice) {
@@ -170,13 +287,17 @@ FN(arr_slice) {
   int end = ARG(1).tag == UNDEF ? len : relative(tonumber(c, a[1]), len);
   V out = array(c);
   for (int i = start; i < end && !c->failed && tick(c); i++)
-    put_key(c, out, index_key(c, i - start), get_key(c, self, index_key(c, i)));
+    if (has_key(c, self, index_key(c, i)))
+      put_key(c, out, index_key(c, i - start),
+              get_key(c, self, index_key(c, i)));
+  put(c, out, "length", num(end > start ? end - start : 0));
   return out;
 }
 FN(arr_index) {
   int len = length(c, self), start = relative(tonumber(c, ARG(1)), len);
   for (int i = start; i < len && !c->failed && tick(c); i++)
-    if (equal(get_key(c, self, index_key(c, i)), ARG(0)))
+    if (has_key(c, self, index_key(c, i)) &&
+        equal(get_key(c, self, index_key(c, i)), ARG(0)))
       return num(i);
   return num(-1);
 }
@@ -188,7 +309,7 @@ static V iterate(Ctx *c, V self, int n, V *a, enum Action action) {
   V out = action == REDUCE ? ARG(1) : action == EACH ? JS_UNDEFINED : array(c);
   bool initialized = n > 1;
   for (int i = 0; i < len && !c->failed && tick(c); i++) {
-    if (self.tag == OBJ && !own_key(self, index_key(c, i)))
+    if (!has_key(c, self, index_key(c, i)))
       continue;
     V item = get_key(c, self, index_key(c, i));
     if (action == REDUCE && !initialized) {
@@ -278,7 +399,8 @@ FN(num_new) {
 FN(bool_new) { return box(self, c->bool_proto, boolean(truth(ARG(0)))); }
 FN(value_of) {
   UNUSED();
-  return self.tag == OBJ ? self.o->self : self;
+  V v = unbox(self);
+  return v.tag == OBJ ? JS_ThrowTypeError(c, "expected primitive") : v;
 }
 FN(primitive_string) { return tostring(c, value_of(c, self, n, a)); }
 FN(num_string) {
@@ -522,15 +644,22 @@ FN(monotonic_now) {
 void builtins(Ctx *c) {
   V g = c->global, o = c->object_proto, a = c->array_proto, s = c->string_proto,
     f = c->function_proto;
-  install(c, g, "undefined", JS_UNDEFINED);
-  install(c, g, "NaN", num(NAN));
-  install(c, g, "Infinity", num(INFINITY));
+  install_fixed(c, g, "undefined", JS_UNDEFINED);
+  install_fixed(c, g, "NaN", num(NAN));
+  install_fixed(c, g, "Infinity", num(INFINITY));
   V obj = constructor(c, "Object", obj_new, o);
   METHOD(obj, "create", create);
   METHOD(obj, "keys", keys);
   METHOD(obj, "defineProperty", define_property);
   METHOD(o, "toString", obj_string);
   METHOD(o, "hasOwnProperty", has_own);
+  Prop *proto = define(c, o, "__proto__");
+  if (proto)
+    *proto = (Prop){.key = proto->key,
+                    .get = native(c, proto_get, "__proto__"),
+                    .set = native(c, proto_set, "__proto__"),
+                    .hidden = true,
+                    .accessor = true};
   constructor(c, "Function", fn_new, f);
   METHOD(f, "call", fn_call);
   METHOD(f, "apply", fn_apply);
@@ -549,8 +678,12 @@ void builtins(Ctx *c) {
   constructor(c, "String", str_new, s);
   constructor(c, "Boolean", bool_new, c->bool_proto);
   V number = constructor(c, "Number", num_new, c->number_proto);
+  a.o->array = true;
   V primitives[] = {s, c->bool_proto, c->number_proto};
-  for (int i = 0; i < 3; i++) {
+  V empty[] = {str(c, ""), boolean(false), num(0)};
+  for (int i = 0; i < 3 && !c->failed; i++) {
+    primitives[i].o->kind = BOX_OBJECT;
+    primitives[i].o->self = empty[i];
     METHOD(primitives[i], "toString", i == 2 ? num_string : primitive_string);
     METHOD(primitives[i], "valueOf", value_of);
   }
@@ -583,7 +716,7 @@ void builtins(Ctx *c) {
   METHOD(math, "abs", absolute);
   METHOD(math, "sqrt", root_fn);
   METHOD(math, "pow", power_fn);
-  install(c, math, "PI", num(acos(-1)));
+  install_fixed(c, math, "PI", num(acos(-1)));
   V performance = object(c, o);
   install(c, g, "performance", performance);
   METHOD(performance, "now", monotonic_now);

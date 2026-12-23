@@ -65,8 +65,7 @@ static V has(Ctx *c, V a, V b) {
   if (b.tag != OBJ)
     return JS_ThrowTypeError(c, "invalid in target");
   Key key = value_key(c, a);
-  return boolean(key.bits && (lookup(c, b, key) ||
-                              (b.o->array && key.bits == c->length.bits)));
+  return boolean(key.bits && has_key(c, b, key));
 }
 static V concat(Ctx *c, V a, V b) {
   a = tostring(c, a);

@@ -24,7 +24,7 @@ if (JSON.stringify({b:1, 10:2, a:3, 9:4}) !== '{"9":4,"10":2,"b":1,"a":3}') thro
 if (JSON.stringify(JSON.parse('{"z":1,"2":{"y":1,"1":2}}')) !== '{"2":{"1":2,"y":1},"z":1}') throw "nested key order";
 // The keys are settled before the first getter runs.
 let shifting = {};
-Object.defineProperty(shifting, "first", {enumerable:true, get:function() {
+Object.defineProperty(shifting, "first", {enumerable:true, configurable:true, get:function() {
   delete shifting.gone; delete shifting.first; shifting.late = 1; shifting[0] = 1;
   for (let i = 0; i < 9; i++) shifting["more" + String(i)] = i;
   return "x";

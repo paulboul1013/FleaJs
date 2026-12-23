@@ -242,9 +242,6 @@ static void quote(Buf *b, V text) {
   byte(b, '"');
 }
 static bool omit(V v) { return v.tag == UNDEF || callable(v); }
-static V unbox(V v) {
-  return v.tag == OBJ && v.o->kind == BOX_OBJECT ? v.o->self : v;
-}
 typedef struct {
   Buf out;
   V replacer; // a function, or undefined
@@ -958,7 +955,7 @@ V regex_new(Ctx *c, V source, V flags) {
   if (!last)
     return JS_EXCEPTION;
   last->value = num(0);
-  last->hidden = true;
+  last->hidden = last->fixed = true;
   re.o->kind = REGEX_OBJECT;
   re.o->self = source;
   re.o->env = flags;
@@ -1040,14 +1037,14 @@ static void getter(Ctx *c, const char *name, Native fn) {
   Prop *p = define(c, c->regex_proto, name);
   if (p) {
     p->get = get;
-    p->hidden = true;
+    p->hidden = p->accessor = true;
   }
 }
 void codecs(Ctx *c) {
   V json = object(c, c->object_proto);
-  put(c, json, "parse", native(c, js_parse, "parse"));
-  put(c, json, "stringify", native(c, js_stringify, "stringify"));
-  put(c, c->global, "JSON", json);
+  install(c, json, "parse", native(c, js_parse, "parse"));
+  install(c, json, "stringify", native(c, js_stringify, "stringify"));
+  install(c, c->global, "JSON", json);
   V regex = native(c, js_regex, "RegExp"), proto = c->regex_proto;
   install(c, c->global, "RegExp", regex);
   install(c, regex, "prototype", proto);

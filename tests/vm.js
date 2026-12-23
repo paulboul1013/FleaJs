@@ -101,3 +101,47 @@ let keyErrors=[];
 for (const bad of [()=>null[7], ()=>undefined[joined], ()=>{"s"[7]=1;}, ()=>missing_name])
   try { bad(); } catch(e) { keyErrors.push(e.message); }
 check(keyErrors.join("|")==="cannot read '7' from null|cannot read 'name' from undefined|cannot set '7' on primitive|missing_name is not defined");
+// Attributes hold, and strict code hears about it.
+function refused(rows) { return rows.map(row => { try { row(); return "allowed"; } catch(e) { return e.name; } }).join(); }
+let locked={open:1};
+Object.defineProperty(locked, "x", {value:1});
+Object.defineProperty(locked, "half", {get:function(){return "got";}, configurable:true});
+check(refused([()=>{locked.x=2;}, ()=>delete locked.x, ()=>{locked.half=1;}, ()=>{Object.create(locked).x=2;},
+  ()=>Object.defineProperty(locked, "x", {value:2}), ()=>Object.defineProperty(locked, "x", {enumerable:true}),
+  ()=>{NaN=1;}, ()=>delete [].length, ()=>{Math.PI=3;}, ()=>Object.defineProperty({}, "y", {get:function(){}, writable:true})])
+  ==="TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError");
+check(locked.x===1 && NaN!==NaN && Object.keys(locked).join()==="open");
+// Redefining keeps whatever the descriptor leaves out.
+Object.defineProperty(locked, "x", {value:1}); Object.defineProperty(locked, "x", {});
+Object.defineProperty(locked, "open", {writable:false});
+Object.defineProperty(locked, "half", {set:function(v){this.open2=v;}}); locked.half=7;
+check(locked.half==="got" && locked.open2===7 && locked.open===1 && Object.keys(locked).join()==="open,open2");
+Object.defineProperty(locked, "half", {value:3, enumerable:true}); check(locked.half===3 && delete locked.half);
+let stuck=[1,2,3,4]; Object.defineProperty(stuck, 1, {configurable:false});
+check(refused([()=>{stuck.length=0;}])==="TypeError" && stuck.length===2);
+Object.defineProperty(stuck, "length", {writable:false});
+check(refused([()=>stuck.push(1), ()=>{stuck[2]=1;}, ()=>stuck.pop()])==="TypeError,TypeError,TypeError" && stuck.join()==="1,2");
+let made=Object.create({a:1}, {b:{value:2, enumerable:true}, c:{value:3}});
+check(made.a+made.b+made.c===6 && Object.keys(made).join()==="b");
+// for-in lists inherited names once, none that are hidden or already gone.
+function listed(v) { let r=[]; for (const k in v) r.push(k); return r.join(); }
+function Base() { this.own=1; this[2]=1; }
+Base.prototype={own:0, shared:1, 1:1, constructor:Base};
+let derived=new Base(); Object.defineProperty(derived, "shared", {value:0});
+check(listed(derived)==="2,own,1,constructor" && listed("ab")==="0,1" && listed(null)==="" && listed(5)==="" && listed(JSON)==="");
+(function(){ let o={a:1,b:2,c:3,d:4}, r=[], f=[]; for (var k in o) { delete o.b; delete o.d; if (k==="a") continue; const j=k; r.push(j); f.push(()=>j); }
+  function late(){return r;} check(late().join()==="c" && f[0]()==="c" && k==="c"); })();
+// __proto__ reaches the prototype, except where it is an ordinary key.
+let base={z:3}, linked={__proto__:base, a:1};
+check(linked.z===3 && linked.__proto__===base && Object.keys(linked).join()==="a" && !linked.hasOwnProperty("__proto__"));
+check(({["__proto__"]:1}).hasOwnProperty("__proto__") && JSON.parse('{"__proto__":1}').hasOwnProperty("__proto__") && (5).__proto__===Number.prototype);
+linked.__proto__=null; check(linked.z===undefined && linked.toString===undefined);
+check(refused([()=>{base.__proto__=Object.create(base);}])==="TypeError" && ({__proto__:5}).__proto__===Object.prototype);
+// A hole is not an element, and what a string or array builds in is its own.
+let holes=[3,,1,,], met=[]; holes.forEach((v,i)=>met.push(i));
+check(holes.length===4 && !(1 in holes) && met.join()==="0,2" && Object.keys(holes).join()==="0,2" && holes.indexOf(undefined)===-1);
+check(holes.reduce((a,b)=>a+b)===4 && !(1 in holes.slice(0,2)) && holes.slice(2).length===2 && !(1 in holes.map(v=>v)) && listed(holes)==="0,2");
+let boxed=new String("héy");
+check(boxed.length===3 && boxed[1]==="é" && Object.keys(boxed).join()==="0,1,2" && boxed.hasOwnProperty("length") && [].hasOwnProperty("length") && "ab".hasOwnProperty(1));
+check(Object("a").length===1 && typeof Object(1)==="object" && Object(1).valueOf()===1 && Object.create([1,2]).length===2 && Object.keys("ab").join()==="0,1");
+check((function(){ let r=0; for (const v of arguments) r+=v; return !Array.isArray(arguments) && arguments.length===2 && JSON.stringify(arguments)==='{"0":1,"1":2}' && r===3; })(1,2));

@@ -21,10 +21,6 @@ static Prop *variable(Ctx *c, V env, Key name) {
   }
   return lookup(c, c->global, name);
 }
-static void append(Ctx *c, V a, V x) {
-  if (a.tag == OBJ)
-    put_key(c, a, index_key(c, a.o->len), x);
-}
 static V closure(Ctx *c, Code *code, V env, V self) {
   V fn = object(c, c->function_proto);
   if (fn.tag != OBJ)
@@ -90,10 +86,13 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     if (code->needs_name)
       put_key(c, env, name_key(code->name), fn);
     if (!code->arrow && code->needs_arguments) {
-      V arguments = array(c);
+      V arguments = object(c, c->object_proto);
       for (int i = 0; i < argc && !c->failed; i++)
-        append(c, arguments, args[i]);
+        put_key(c, arguments, index_key(c, i), args[i]);
+      install(c, arguments, "length", num(argc));
       put(c, env, "arguments", arguments);
+      if (!c->failed)
+        arguments.o->kind = ARGUMENTS_OBJECT;
     }
     for (int i = 0; i < code->argc; i++)
       put_key(c, env, name_key(code->params[i]),
@@ -219,9 +218,14 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       if (p) {
         if (p->constant)
           JS_ThrowTypeError(c, "constant '%s' redeclared", in.literal->str);
+        else if ((p->accessor || p->readonly) && (n == 2 || p->fixed))
+          put_key(c, a, p->key, TOP); // a global that is not a plain variable
         else {
-          p->value = TOP;
-          p->constant = n == 1;
+          Prop variable = {.key = p->key,
+                           .value = TOP,
+                           .hidden = p->hidden,
+                           .constant = n == 1};
+          *p = variable;
         }
       }
       break;
@@ -241,7 +245,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       a = POP();
       if (in.op == OP_METHOD)
         PUSH(a);
-      PUSH(in.op == OP_DEL ? boolean(del(c, a, key)) : get_key(c, a, key));
+      PUSH(in.op == OP_DEL ? boolean(del(c, a, key) > 0) : get_key(c, a, key));
       break;
     }
     case OP_SET: {
@@ -253,6 +257,19 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       PUSH(x);
       break;
     }
+    case OP_FIELD: {
+      x = POP();
+      Key key = value_key(c, POP());
+      Prop *p = key.bits ? define_key(c, TOP, key) : NULL;
+      if (p)
+        p->value = x;
+      break;
+    }
+    case OP_PROTO:
+      x = POP();
+      if (x.tag == OBJ || x.tag == NIL)
+        TOP.o->proto = x;
+      break;
     case OP_DUP:
       PUSH(TOP);
       break;
@@ -362,12 +379,19 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       result = POP();
       goto done;
     case OP_REQUIRE_ARRAY:
-      if (TOP.tag != OBJ || !TOP.o->array)
+      if (TOP.tag != OBJ || (!TOP.o->array && TOP.o->kind != ARGUMENTS_OBJECT))
         JS_ThrowTypeError(c, "for-of requires an array");
       break;
     case OP_KEYS:
       a = POP();
-      PUSH(a.tag == OBJ ? own_names(c, a) : array(c));
+      PUSH(all_names(c, a));
+      break;
+    case OP_PRESENT:
+      a = POP();
+      if (!has_key(c, a.o->self, value_key(c, TOP))) {
+        --sp;
+        pc = n;
+      }
       break;
     case OP_UPDATE: {
       Key key;

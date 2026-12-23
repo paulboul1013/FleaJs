@@ -195,7 +195,7 @@ Prop *define(Ctx *c, V v, const char *name) {
   Key key = make_key(c, name);
   return key.bits ? define_key(c, v, key) : NULL;
 }
-static V prototype(Ctx *c, V v) {
+V prototype(Ctx *c, V v) {
   switch (v.tag) {
   case STR:
     return c->string_proto;
@@ -209,13 +209,46 @@ static V prototype(Ctx *c, V v) {
     return JS_NULL;
   }
 }
-Prop *lookup(Ctx *c, V v, Key key) {
+V unbox(V v) { return v.tag == OBJ && v.o->kind == BOX_OBJECT ? v.o->self : v; }
+// Lengths and the characters of a string are not stored as properties.
+static bool built_in(Ctx *c, V v, Key key) {
+  if (!is_index(key) && key.bits != c->length.bits)
+    return false;
+  V text = unbox(v);
+  return text.tag == STR ? !is_index(key) || key_index(key) < unit_length(text)
+                         : v.tag == OBJ && v.o->array && !is_index(key);
+}
+static V built_in_value(Ctx *c, V v, Key key) {
+  V text = unbox(v);
+  if (!is_index(key))
+    return num((double)(text.tag == STR ? unit_length(text) : v.o->len));
+  Units u = units(text);
+  for (uint32_t i = key_index(key); i; i--)
+    next_unit(&u);
+  return take_units(c, &u, 1);
+}
+// The first object from v upwards that has the key, or undefined. Its property
+// goes to p, or NULL if the key is built in.
+static V owner(Ctx *c, V v, Key key, Prop **p) {
   for (int n = 0; n < 512 && v.tag != NIL; n++, v = prototype(c, v)) {
-    Prop *p = own_key(v, key);
-    if (p)
-      return p;
+    *p = own_key(v, key);
+    if (*p || built_in(c, v, key))
+      return v;
   }
-  return NULL;
+  *p = NULL;
+  return JS_UNDEFINED;
+}
+Prop *lookup(Ctx *c, V v, Key key) {
+  Prop *p;
+  owner(c, v, key, &p);
+  return p;
+}
+bool has_own_key(Ctx *c, V v, Key key) {
+  return own_key(v, key) || built_in(c, v, key);
+}
+bool has_key(Ctx *c, V v, Key key) {
+  Prop *p;
+  return owner(c, v, key, &p).tag != UNDEF;
 }
 static V unreadable(Ctx *c, V v, const char *name) {
   return JS_ThrowTypeError(c, "cannot read '%s' from %s", name,
@@ -226,26 +259,11 @@ V get_key(Ctx *c, V v, Key key) {
     return JS_EXCEPTION;
   if (v.tag == UNDEF || v.tag == NIL)
     return unreadable(c, v, key_chars(key, (char[KEY_CHARS]){0}));
-  if ((v.tag == STR || (v.tag == OBJ && v.o->array)) &&
-      key.bits == c->length.bits)
-    return num((double)(v.tag == STR ? unit_length(v) : v.o->len));
-  if (v.tag == STR && is_index(key)) {
-    size_t i = key_index(key);
-    if (i < v.o->len) {
-      Units u = units(v);
-      while (i && next_unit(&u) >= 0)
-        i--;
-      V part = take_units(c, &u, 1);
-      if (part.tag != UNDEF)
-        return part;
-    }
-  }
-  Prop *p = lookup(c, v, key);
+  Prop *p;
+  V from = owner(c, v, key, &p);
   if (!p)
-    return JS_UNDEFINED;
-  if (p->get.tag == OBJ)
-    return call(c, p->get, v, 0, NULL);
-  return p->value;
+    return from.tag == UNDEF ? JS_UNDEFINED : built_in_value(c, from, key);
+  return p->get.tag == OBJ ? call(c, p->get, v, 0, NULL) : p->value;
 }
 V get(Ctx *c, V v, const char *name) {
   Key key = find_key(c, name);
@@ -263,11 +281,17 @@ static int by_index(const void *a, const void *b) {
 // Indices ascending, then names in the order they were added.
 Key *own_keys(Ctx *c, V v, size_t *count) {
   *count = 0;
+  V text = unbox(v);
+  size_t n = 0, chars = text.tag == STR ? unit_length(text) : 0;
+  if (v.tag != OBJ && !chars)
+    return NULL;
   Obj *o = v.o;
-  Key *keys = o->count ? mem(c, NULL, (size_t)o->count * sizeof *keys) : NULL;
+  size_t size = chars + (size_t)o->count;
+  Key *keys = size ? mem(c, NULL, size * sizeof *keys) : NULL;
   if (!keys)
     return NULL;
-  size_t n = 0;
+  for (; n < chars; n++)
+    keys[n] = index_key(c, n);
   bool sorted = true;
   for (int i = 0; i < o->count; i++) {
     Key key = o->props[i].key;
@@ -284,17 +308,47 @@ Key *own_keys(Ctx *c, V v, size_t *count) {
   *count = n;
   return keys;
 }
+// Add the names that owner has and nothing before it on the way from v does.
+static void add_names(Ctx *c, V out, V v, V owner) {
+  size_t count;
+  Key *keys = own_keys(c, owner, &count);
+  for (size_t i = 0; i < count && !c->failed; i++) {
+    V o = v;
+    while (!equal(o, owner) && !has_own_key(c, o, keys[i]))
+      o = prototype(c, o);
+    if (equal(o, owner))
+      put_key(c, out, index_key(c, out.o->len), key_string(c, keys[i]));
+  }
+  mem(c, keys, 0);
+}
 V own_names(Ctx *c, V v) {
   V out = array(c);
-  size_t count;
-  Key *keys = own_keys(c, v, &count);
-  for (size_t i = 0; i < count && !c->failed; i++)
-    put_key(c, out, index_key(c, i), key_string(c, keys[i]));
-  mem(c, keys, 0);
+  if (!c->failed)
+    add_names(c, out, v, v);
   return out;
 }
+V all_names(Ctx *c, V v) {
+  V out = array(c);
+  for (V o = v; o.tag > NIL && !c->failed; o = prototype(c, o))
+    add_names(c, out, v, o);
+  if (!c->failed)
+    out.o->self = v;
+  return out;
+}
+int refuse(Ctx *c, const char *fmt, Key key) {
+  if (c->compat)
+    return 0;
+  JS_ThrowTypeError(c, fmt, key_chars(key, (char[KEY_CHARS]){0}));
+  return -1;
+}
 int del(Ctx *c, V v, Key key) {
+  if (v.tag == UNDEF || v.tag == NIL) {
+    unreadable(c, v, key_chars(key, (char[KEY_CHARS]){0}));
+    return -1;
+  }
   Prop *p = own_key(v, key);
+  if (p ? p->fixed : built_in(c, v, key))
+    return refuse(c, "cannot delete '%s'", key);
   if (!p)
     return 1;
   Obj *o = v.o;
@@ -318,44 +372,75 @@ int del(Ctx *c, V v, Key key) {
   }
   return 1;
 }
+double array_length(Ctx *c, V x) {
+  double n = tonumber(c, x);
+  if (!isfinite(n) || n < 0 || n > UINT32_MAX || floor(n) != n)
+    fail(c, "RangeError", "invalid array length");
+  return c->failed ? -1 : n;
+}
+static int set_length(Ctx *c, V v, V x) {
+  Obj *o = v.o;
+  double n = array_length(c, x);
+  if (c->failed)
+    return -1;
+  if (o->fixed_length && n != o->len)
+    return refuse(c, "cannot assign to read-only '%s'", c->length);
+  size_t len = (size_t)n;
+  if (len < o->len) {
+    // An element that cannot be deleted stops the array from shrinking.
+    for (int i = 0; i < o->count; i++) {
+      Prop *p = o->props + i;
+      if (p->fixed && is_index(p->key) && key_index(p->key) >= len)
+        len = (size_t)key_index(p->key) + 1;
+    }
+    int j = 0;
+    for (int i = 0; i < o->count; i++) {
+      Key k = o->props[i].key;
+      if (!is_index(k) || key_index(k) < len)
+        o->props[j++] = o->props[i];
+    }
+    o->count = j;
+    index_props(o);
+  }
+  o->len = len;
+  return len == n ? 1 : refuse(c, "cannot shorten '%s'", c->length);
+}
 int put_key(Ctx *c, V v, Key key, V x) {
   char chars[KEY_CHARS];
   if (c->failed || x.tag == EXC)
     return -1;
-  if (v.tag != OBJ) {
-    JS_ThrowTypeError(c, "cannot set '%s' on primitive", key_chars(key, chars));
-    return -1;
-  }
+  if (v.tag == UNDEF || v.tag == NIL)
+    JS_ThrowTypeError(c, "cannot set '%s' on %s", key_chars(key, chars),
+                      v.tag == NIL ? "null" : "undefined");
+  if (v.tag != OBJ)
+    return c->failed ? -1 : refuse(c, "cannot set '%s' on primitive", key);
   Obj *o = v.o;
-  Prop *p = lookup(c, v, key);
-  if (p && p->set.tag == OBJ) {
-    call(c, p->set, v, 1, &x);
+  // An inherited property has a say too, unless it is a plain one.
+  Prop *p = own_key(v, key), *rule = p;
+  V from = p ? v : owner(c, v, key, &rule);
+  if (rule && rule->accessor) {
+    if (rule->set.tag != OBJ)
+      return refuse(c, "cannot set '%s', which has no setter", key);
+    call(c, rule->set, v, 1, &x);
     return c->failed ? -1 : 1;
   }
-  if (p && p->constant) {
+  if (rule && rule->constant) {
     JS_ThrowTypeError(c, "assignment to constant '%s'", key_chars(key, chars));
     return -1;
   }
-  if (o->array && key.bits == c->length.bits) {
-    double n = tonumber(c, x);
-    if (!isfinite(n) || n < 0 || n > UINT32_MAX || floor(n) != n) {
-      fail(c, "RangeError", "invalid array length");
-      return -1;
+  if (rule && rule->readonly)
+    return refuse(c, "cannot assign to read-only '%s'", key);
+  if (!p) {
+    if (from.tag != UNDEF && !rule) {
+      if (equal(from, v) && o->array)
+        return set_length(c, v, x);
+      if (!from.o->array || from.o->fixed_length)
+        return refuse(c, "cannot assign to read-only '%s'", key);
     }
-    if (n < o->len) {
-      int j = 0;
-      for (int i = 0; i < o->count; i++) {
-        Key k = o->props[i].key;
-        if (!is_index(k) || key_index(k) < n)
-          o->props[j++] = o->props[i];
-      }
-      o->count = j;
-      index_props(o);
-    }
-    o->len = (size_t)n;
-    return 1;
+    if (o->fixed_length && is_index(key) && key_index(key) >= o->len)
+      return refuse(c, "cannot add '%s'", key);
+    p = define_key(c, v, key);
   }
-  p = define_key(c, v, key);
   if (!p)
     return -1;
   p->value = x;

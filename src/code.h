@@ -23,7 +23,9 @@ typedef enum {
   OP_ARRAY, // push empty object or array
   OP_GET,
   OP_SET,
-  OP_DEL, // SET pops base,key,value pushes value
+  OP_DEL,   // SET pops base,key,value pushes value
+  OP_FIELD, // base,key,value -> base
+  OP_PROTO, // base,value -> base
   OP_DUP,
   OP_DUP2,
   OP_POP,
@@ -68,9 +70,10 @@ typedef enum {
   OP_THROW,
   OP_RETURN, // catch target i with error pushed
   OP_REQUIRE_ARRAY,
-  OP_KEYS,  // object -> array of keys
-  OP_UPDATE // i=+1,-1 prefix or +2,-2 postfix; without a name pop
-            // base,key
+  OP_KEYS,    // object -> array of keys
+  OP_PRESENT, // key,keys -> key, or skip to i if the object lost that key
+  OP_UPDATE   // i=+1,-1 prefix or +2,-2 postfix; without a name pop
+              // base,key
 } Op;
 typedef struct {
   Op op;

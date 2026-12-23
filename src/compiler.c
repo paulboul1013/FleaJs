@@ -403,7 +403,7 @@ static void hoist_declarations(Parser *p) {
   for (int i = p->hoist; i < f->count; i++) {
     Ins *ins = sorted + i;
     if ((ins->op == OP_JUMP || ins->op == OP_JF || ins->op == OP_JT ||
-         ins->op == OP_TRY) &&
+         ins->op == OP_TRY || ins->op == OP_PRESENT) &&
         ins->i < f->count)
       ins->i = f->ins[ins->i].line;
   }
@@ -539,22 +539,29 @@ static void collection(Parser *p, bool arr) {
   int idx = 0;
   const char *end = arr ? "]" : "}";
   while (!eat(p, end)) {
-    op(p, OP_DUP);
-    if (arr) {
+    if (arr && is(p, ",")) {
+      // A missing element only counts towards the length.
+      op(p, OP_DUP);
+      emit_key(p, key_name(p->c->length));
+      op(p, OP_NUM);
+      last(p)->n = ++idx;
+      op(p, OP_SET);
+      op(p, OP_POP);
+    } else if (arr) {
       op(p, OP_NUM);
       last(p)->n = idx++;
-      if (is(p, ","))
-        op(p, OP_UNDEF);
-      else
-        expr(p, 2);
+      expr(p, 2);
+      op(p, OP_FIELD);
     } else {
       Obj *k = NULL;
+      bool proto = false;
       if (eat(p, "[")) {
         expr(p, 1);
         expect(p, "]");
       } else if (p->t.kind == STRING) {
         int len;
         char *s = literal(p, &len);
+        proto = !strcmp(s, "__proto__");
         emit(p, OP_STR, len, s);
       } else if (p->t.kind == NUMBER) {
         const char *digits = p->t.start;
@@ -565,9 +572,13 @@ static void collection(Parser *p, bool arr) {
         advance(p);
       } else {
         k = id(p);
+        proto = !strcmp(k->str, "__proto__");
         emit_key(p, k);
       }
       constant_key(p);
+      proto = proto && is(p, ":");
+      if (proto)
+        op(p, OP_POP);
       if (eat(p, ":"))
         expr(p, 2);
       else if (is(p, "("))
@@ -576,9 +587,8 @@ static void collection(Parser *p, bool arr) {
         emit_name(p, OP_LOAD, 0, k);
       else
         error(p, "expected property value");
+      op(p, proto ? OP_PROTO : OP_FIELD);
     }
-    op(p, OP_SET);
-    op(p, OP_POP);
     if (!eat(p, ",")) {
       expect(p, end);
       break;
@@ -967,6 +977,7 @@ static void for_each(Parser *p, int kind, Obj *name, bool values) {
     next = op(p, OP_LEAVE); // Release the previous iteration on continue.
     patch(p, first);
   }
+  int start = p->code->count;
   emit_name(p, OP_LOAD, 0, index);
   emit_name(p, OP_LOAD, 0, items);
   emit_key(p, key_name(p->c->length));
@@ -976,6 +987,10 @@ static void for_each(Parser *p, int kind, Obj *name, bool values) {
   emit_name(p, OP_LOAD, 0, items);
   emit_name(p, OP_UPDATE, 2, index);
   op(p, OP_GET);
+  if (!values) {
+    emit_name(p, OP_LOAD, 0, items);
+    emit(p, OP_PRESENT, start, NULL);
+  }
   if (lexical)
     scope(p);
   if (kind >= 0)

@@ -16,13 +16,16 @@ static inline Key name_key(Obj *name) { return (Key){(uintptr_t)name}; }
 typedef struct Prop {
   Key key;
   V value, get, set;
-  bool hidden, constant;
+  // Not enumerable, not writable, not configurable, has get and set. A
+  // constant is a const variable, which always throws when assigned.
+  bool hidden, readonly, fixed, accessor, constant;
 } Prop;
 typedef struct Code Code;
-enum { PLAIN_OBJECT, BOX_OBJECT, REGEX_OBJECT };
+enum { PLAIN_OBJECT, ARGUMENTS_OBJECT, BOX_OBJECT, REGEX_OBJECT };
 struct Obj {
   Obj *next;
   bool marked, array, uncatchable, host, interned;
+  bool fixed_length; // of an array
   unsigned char kind;
   Obj *gray;
   int *slots;
@@ -110,8 +113,15 @@ Prop *own_key(V, Key);
 Prop *define(Ctx *, V, const char *);
 Prop *define_key(Ctx *, V, Key);
 Prop *lookup(Ctx *, V, Key);
+V prototype(Ctx *, V);
+V unbox(V); // the primitive inside an object such as new Number(1)
+bool has_own_key(Ctx *, V, Key);
+bool has_key(Ctx *, V, Key);
 Key *own_keys(Ctx *, V, size_t *count); // enumerable; free with mem
 V own_names(Ctx *, V);                  // the same, as an array of strings
+double array_length(Ctx *, V);          // or -1 after throwing
+V all_names(Ctx *, V); // with the inherited ones, remembering the object
+int refuse(Ctx *, const char *fmt, Key); // 0, or -1 after throwing if strict
 bool callable(V);
 V call(Ctx *, V fn, V self, int argc, V *args);
 V native(Ctx *, Native, const char *);
