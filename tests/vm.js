@@ -98,9 +98,9 @@ let wide={}; for (let i=0;i<40;i++) { wide["k"+String(i)]=i; wide[i]=-i; }
 let total=0; for (const k in wide) total+=wide[k];
 check(total===0 && wide.k39===39 && wide["39"]===-39 && Object.keys(wide).length===80);
 let keyErrors=[];
-for (const bad of [()=>null[7], ()=>undefined[joined], ()=>{"s"[7]=1;}, ()=>missing_name])
+for (const bad of [()=>null[7], ()=>undefined[joined], ()=>{"s"[7]=1;}, ()=>missing_name, ()=>missing_count++])
   try { bad(); } catch(e) { keyErrors.push(e.message); }
-check(keyErrors.join("|")==="cannot read '7' from null|cannot read 'name' from undefined|cannot set '7' on primitive|missing_name is not defined");
+check(keyErrors.join("|")==="cannot read '7' from null|cannot read 'name' from undefined|cannot set '7' on primitive|missing_name is not defined|missing_count is not defined");
 // Attributes hold, and strict code hears about it.
 function refused(rows) { return rows.map(row => { try { row(); return "allowed"; } catch(e) { return e.name; } }).join(); }
 let locked={open:1};

@@ -512,6 +512,8 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       if (in.literal) {
         key = name_key(in.literal);
         a = resolve(c, env, key);
+        if (a.tag == UNDEF)
+          fail(c, "ReferenceError", "%s is not defined", in.literal->str);
       } else {
         key = value_key(c, POP());
         a = POP();
