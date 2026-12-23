@@ -210,6 +210,13 @@ for (let i = 0; i < 1; i++) { let i = "body"; same(i, "body"); }
 try { throw "thrown"; } catch (e) { var e; same(e, "thrown"); { let e = "block"; same(e, "block"); } }
 (function f(g) { { let g = 1; } var g; function h() {} var h; let f = "own"; same(`${f} ${g} ${typeof h}`, "own 2 function"); })(2);
 
+// An arrow function ends with its body, so what is on the next line is new.
+let ended = () => { return "ended"; }
+[1, 2].map(x => note(x))
+let closed = x => { return x; }
+(note(3))
+same(ended() + closed("!") + noted(), "ended!1,2,3");
+
 // A class makes objects that share its methods, which no loop comes across.
 class Point {
   constructor(x, y = 2) { this.x = x; this.y = y; }

@@ -1250,10 +1250,12 @@ static Op primary(Parser *p) {
   }
   bool construct = eat(p, "new");
   int first = p->code->count, chain = -1, how = 0;
+  bool arrow = false; // nothing can follow the body of one
   const char *start = p->t.start;
   if (is(p, "(") && p->t.start >= p->plain && ahead(p, arrow_params)) {
     callee = function(p, start, NULL, ARROW, NULL);
     value = TY_FUNCTION;
+    arrow = true;
   } else if (eat(p, "(")) {
     ref = expr(p, 1);
     value = p->value;
@@ -1314,6 +1316,7 @@ static Op primary(Parser *p) {
     if (is(p, "=>")) {
       callee = function(p, start, NULL, ARROW, name);
       value = TY_FUNCTION;
+      arrow = true;
     } else {
       Symbol *binding = name->symbol;
       if (binding) {
@@ -1324,7 +1327,9 @@ static Op primary(Parser *p) {
       ref = OP_LOAD;
     }
   }
-  for (;;) {
+  if (arrow && construct)
+    error(p, "new before an arrow function");
+  while (!arrow) {
     if (construct && is(p, "?."))
       error(p, "new with ?.");
     bool optional = eat(p, "?.");
@@ -1382,7 +1387,7 @@ static Op primary(Parser *p) {
     link_jumps(p, chain, p->code->count);
     ref = ref == OP_GET ? OP_CHAIN : OP_POP;
   }
-  if (!p->t.newline && (is(p, "++") || is(p, "--"))) {
+  if (!arrow && !p->t.newline && (is(p, "++") || is(p, "--"))) {
     value = TY_NUMBER;
     update(p, ref, is(p, "++") ? 2 : -2);
     ref = OP_POP;
