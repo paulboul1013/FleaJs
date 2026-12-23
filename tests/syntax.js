@@ -149,3 +149,11 @@ function failure(f) { try { f(); return "none"; } catch (e) { return e.name; } }
 same([failure(() => { let {} = null; }), failure(() => { let [] = {}; }), failure(() => [...5]), failure(() => { (({a}) => a)(); }), failure(() => Math.max(...null))].join(), "TypeError,TypeError,TypeError,TypeError,TypeError");
 same((who, [1, 2][1]) + ({a: (3)}).a, 5);
 same([/[)(]/.test("("), 8 / 2 / (2), (() => { if (one) /[}"]/.test("}"); return [4][0] / 2; })()].join(), "true,2,2");
+
+// Literals that hold patterns, or start like one, are still literals.
+let inner, holder = {a: 1, f() { let q; [q] = [4]; return q; }, get g() { let q; ({q} = {q: 5}); return q; }, last: [inner] = [6]};
+same([holder.f(), holder.g, inner, holder.last.length].join(), "4,5,6,1");
+({get: inner, set: place.set = 2, f: (function() { return place; })().own} = {get: 1, f: 3});
+same([inner, place.set, place.own].join(), "1,2,3");
+let index = 3, instance = 4
+same(index + instance, 7);

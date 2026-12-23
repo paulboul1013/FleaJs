@@ -236,6 +236,9 @@ static void advance(Parser *p) {
     if (!*s)
       error(p, "unterminated string");
     s++;
+  } else if (strchr("()[]{},;:", *s)) {
+    t->kind = PUNCT;
+    s++;
   } else {
     static const char *ops[] = {
         "...", ">>>=", "===", "!==", ">>>", "<<=", ">>=", "**=", "&&=",
@@ -253,7 +256,7 @@ static void advance(Parser *p) {
   t->next = s;
 }
 static bool is(Parser *p, const char *s) {
-  return (size_t)(p->t.next - p->t.start) == strlen(s) &&
+  return *p->t.start == *s && (size_t)(p->t.next - p->t.start) == strlen(s) &&
          !memcmp(p->t.start, s, strlen(s));
 }
 static bool eat(Parser *p, const char *s) {
@@ -774,12 +777,45 @@ static int arrow_params(Parser *p) {
     p->plain = p->t.start;
   return 0;
 }
-// Whether the literal ahead is a pattern that something is assigned to.
+// Whether the literal ahead is a pattern that something is assigned to. Most
+// are not, which tends to show in their first element.
 static int assigned(Parser *p) {
   int patterns = p->patterns;
-  skip_group(p);
-  if (is(p, "="))
-    return 1;
+  bool object = is(p, "{"), literal = false;
+  const char *end = object ? "}" : "]";
+  enter(p);
+  advance(p);
+  while (!literal && !is(p, end)) {
+    if (object && !is(p, "...")) {
+      if (is(p, "["))
+        skip_group(p);
+      else
+        advance(p);
+      // Anything else after the key makes it a method or an accessor.
+      literal = !is(p, ":") && !is(p, "=") && !is(p, ",") && !is(p, end);
+      if (literal)
+        break;
+      eat(p, ":");
+    }
+    bool constant = p->t.kind == NUMBER || p->t.kind == STRING ||
+                    is(p, "true") || is(p, "false") || is(p, "null");
+    if (is(p, "function")) {
+      while (!is(p, "("))
+        advance(p);
+      skip_group(p);
+      skip_group(p);
+      constant = true;
+    } else if (constant)
+      advance(p);
+    literal = constant && (is(p, ",") || is(p, end));
+    skip_until(p, end, true);
+    eat(p, ",");
+  }
+  if (!literal) {
+    advance(p);
+    if (is(p, "="))
+      return 1;
+  }
   if (patterns == p->patterns)
     p->plain = p->t.start;
   return 0;
@@ -1139,7 +1175,9 @@ static int precedence(Parser *p) {
                                  "* / %",
                                  "**"};
   size_t len = p->t.next - p->t.start;
-  if (!len || len > 10)
+  // Most expressions end here, before something that is no operator.
+  if (strchr(")]};:", *p->t.start) || len > 10 ||
+      (p->t.kind == ID && *p->t.start != 'i'))
     return 0;
   for (int i = 1; i <= 14; i++)
     for (const char *s = groups[i]; *s;) {
