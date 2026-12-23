@@ -162,7 +162,9 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       PUSH(((V){.tag = STR, .o = in.literal}));
       break;
     case OP_REGEX:
-      PUSH(regex_new(c, in.s, in.s + strlen(in.s) + 1));
+      a = str(c, in.s);
+      b = str(c, in.s + strlen(in.s) + 1);
+      PUSH(regex_new(c, a, b));
       break;
     case OP_FN:
       PUSH(closure(c, in.fn, env, self));

@@ -31,3 +31,35 @@ Object.defineProperty(shifting, "first", {enumerable:true, get:function() {
 }});
 shifting.gone = 1; shifting.last = 2;
 if (JSON.stringify(shifting) !== '{"first":"x","last":2}') throw "changing keys";
+// Each row is an expression that has to be true.
+function all(name, rows) { for (var i = 0; i < rows.length; i++) if (rows[i] !== true) throw name + " " + String(i); }
+function found(re, text) { var m = re.exec(text); return m ? String(m.index) + ":" + m.map(String).join("|") : "none"; }
+// Positions and the dot count UTF-16 units, not bytes.
+all("units", [
+  found(/^.$/, "中") === "0:中", found(/b/, "é中b") === "2:b", found(/^..$/, "😀") === "0:😀", !/^.$/.test("😀"),
+  found(/[中-文]+/, "a中文b") === "1:中文", found(/[^a]/, "é") === "0:é", !/[中]/.test("丮"), !/[é]/.test("è"),
+  found(/\ude00/, "😀") === "1:\ude00", "é中".split(/(?:)/).join("|") === "é|中", "a中b中".split(/中/, 2).join("|") === "a|b"
+]);
+var every = /中/g, places = [], hit;
+while ((hit = every.exec("a中中b中"))) places.push(String(hit.index) + "-" + String(every.lastIndex));
+all("lastIndex", [places.join() === "1-2,2-3,4-5", every.lastIndex === 0]);
+all("escapes", [
+  /^\u0041\x42\cJ\0$/.test("AB\n\0"), /^[\u4e00-\u9fff]$/.test("中"), !/^[\u4e00-\u9fff]$/.test("a"), /^\u4e$/.test("u4e"),
+  /^\s+$/.test(" \u3000\u00a0\ufeff\u2028"), !/\S/.test("\u3000"), /^\W$/.test("中"), !/./.test("\n\r\u2028\u2029"),
+  /^b$/m.test("a\u2028b"), /[^]/.test("\n"), !/[]/.test("a"), /./s.test("\u2028")
+]);
+all("ignoring case", [
+  /É/i.test("é"), /[à-ý]/i.test("Ä"), !/[à-ý]/.test("Ä"), !/[^é]/i.test("É"), /σ/i.test("ς"), /ÿ/i.test("Ÿ"), /ж/i.test("Ж"),
+  !/ß/i.test("SS"), !/s/i.test("ſ"), !/\w/i.test("ſ"), !/[a-z]/i.test("\u212a")
+]);
+// A loop forgets what the turn before captured, and no turn may be empty.
+all("loops", [
+  found(/(z)((a+)?(b+)?(c))*/, "zaacbbbcac") === "0:zaacbbbcac|z|ac|a|undefined|c", found(/(a*)*/, "b") === "0:|undefined",
+  found(/()?/, "b") === "0:|undefined", found(/(?:|a)+/, "a") === "0:a", found(/(?:a*|b)*c/, "aabbc") === "0:aabbc"
+]);
+var copy = new RegExp(/a\/b/g), slash = new RegExp("/[/]\n");
+all("properties", [
+  String(copy) === "/a\\/b/g", copy.global && !copy.ignoreCase && copy.flags === "g", RegExp("a", "mig").flags === "gim",
+  slash.source === "\\/[/]\\n" && slash.test("//\n"), new RegExp("").source === "(?:)", copy instanceof RegExp,
+  Object.keys(copy).length === 0, copy.exec === slash.exec, Object.keys(/a/.exec("a")).join() === "0,index,input,groups"
+]);

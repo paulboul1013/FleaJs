@@ -19,9 +19,11 @@ typedef struct Prop {
   bool hidden, constant;
 } Prop;
 typedef struct Code Code;
+enum { PLAIN_OBJECT, REGEX_OBJECT };
 struct Obj {
   Obj *next;
   bool marked, array, uncatchable, host, interned;
+  unsigned char kind;
   Obj *gray;
   int *slots;
   int roots;
@@ -29,7 +31,11 @@ struct Obj {
   char *str;
   size_t len;
   Prop *props;
-  int count, cap;
+  int count;
+  union {
+    int cap;
+    int units; // of a string: its length and one more, once counted
+  };
   V proto;
   Native native;
   Code *code;
@@ -38,7 +44,7 @@ struct Obj {
 struct JSContext {
   JSRuntime *rt;
   V global, object_proto, array_proto, string_proto, function_proto,
-      number_proto, bool_proto, error;
+      number_proto, bool_proto, regex_proto, error;
   bool compat, failed, fatal;
   void *opaque;
   Obj *objects;
@@ -46,6 +52,8 @@ struct JSContext {
   Obj **names; // hash table of interned strings, held weakly
   size_t name_cap, name_count;
   Key length;
+  Obj *wide_owner; // the string last searched as UTF-16, until collection
+  uint16_t *wide;
   unsigned depth, ticks;
   size_t threshold, entry; // collect above these in a run, at host entry
   V oom;
@@ -73,7 +81,9 @@ const char *skip_space(const char *);
 const char *trim_space(const char *start, const char *end);
 V change_case(Ctx *, V text, bool up);
 int fold(int unit); // equal for units that differ only in case
-int digit(int);     // 36 if not one
+// Report what the units from low to high fold to, apart from themselves.
+void fold_range(int low, int high, void (*)(void *, int, int), void *);
+int digit(int); // 36 if not one
 double scan_number(const char **);
 double string_number(V);
 double integer_prefix(Ctx *, V text, int radix); // 0 to detect the radix
@@ -125,7 +135,8 @@ struct JSRuntime {
 void collect(Ctx *, Obj *, V *, int);
 void builtins(Ctx *);
 void codecs(Ctx *);
-V regex_new(Ctx *, const char *pattern, const char *flags);
+void install(Ctx *, V obj, const char *key, V value); // not enumerable
+V regex_new(Ctx *, V source, V flags);
 V regex_split(Ctx *, V text, V regex, uint32_t limit);
 Code *compile(Ctx *, const char *, size_t, const char *);
 void free_code(Ctx *, Code *);

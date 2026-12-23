@@ -1,4 +1,5 @@
 #include "internal.h"
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,10 +66,14 @@ int next_unit(Units *u) {
 }
 
 size_t unit_length(V s) {
+  if (s.o->units)
+    return (size_t)s.o->units - 1;
   Units u = units(s);
   size_t len = 0;
   while (next_unit(&u) >= 0)
     len++;
+  if (len < INT_MAX)
+    s.o->units = (int)len + 1;
   return len;
 }
 

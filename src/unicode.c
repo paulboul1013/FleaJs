@@ -95,6 +95,21 @@ int fold(int unit) {
   int x = upper(unit);
   return x > 0xffff || (x < 128 && unit >= 128) ? unit : x;
 }
+void fold_range(int low, int high, void (*add)(void *, int, int), void *to) {
+  for (size_t i = 0; i < COUNT(to_upper) && to_upper[i].first <= high; i++) {
+    const CaseRange *r = to_upper + i;
+    int first = r->first, last = r->last < high ? r->last : high;
+    if (first < low)
+      first += (low - first + r->step - 1) / r->step * r->step;
+    if (first > last || fold(first) == first)
+      continue;
+    if (r->step == 1)
+      add(to, first + r->delta, last + r->delta);
+    else
+      for (; first <= last; first += r->step)
+        add(to, first + r->delta, first + r->delta);
+  }
+}
 static int next_char(Units *u) {
   int x = next_unit(u);
   return u->low ? 0x10000 + (x - 0xd800) * 1024 + next_unit(u) - 0xdc00 : x;

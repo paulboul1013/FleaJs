@@ -148,7 +148,8 @@ void collect(Ctx *c, Obj *boundary, V *stack, int sp) {
     mark(&work, stack[i]);
   V fixed[] = {c->global,       c->object_proto,   c->array_proto,
                c->string_proto, c->function_proto, c->number_proto,
-               c->bool_proto,   c->error,          c->oom};
+               c->bool_proto,   c->regex_proto,    c->error,
+               c->oom};
   for (size_t i = 0; i < sizeof fixed / sizeof *fixed; i++)
     mark(&work, fixed[i]);
   mark_key(c->length);
@@ -169,6 +170,9 @@ void collect(Ctx *c, Obj *boundary, V *stack, int sp) {
       mark(&work, p->set);
     }
   }
+  mem(c, c->wide, 0);
+  c->wide = NULL;
+  c->wide_owner = NULL;
   sweep(c);
   Code **link = &c->codes;
   while (*link) {
@@ -204,6 +208,7 @@ Ctx *flea_new_context(JSRuntime *r, FleaMode mode) {
   c->string_proto = object(c, c->object_proto);
   c->number_proto = object(c, c->object_proto);
   c->bool_proto = object(c, c->object_proto);
+  c->regex_proto = object(c, c->object_proto);
   if (!c->failed)
     builtins(c);
   if (!c->failed)
@@ -235,6 +240,7 @@ void JS_FreeContext(Ctx *c) {
     free_code(c, code);
   }
   sweep(c);
+  mem(c, c->wide, 0);
   mem(c, c->names, 0);
   c->rt->ctx = NULL;
   free(c);

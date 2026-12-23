@@ -15,7 +15,7 @@
   (void)n;                                                                     \
   (void)a
 
-static void install(Ctx *c, V obj, const char *key, V value) {
+void install(Ctx *c, V obj, const char *key, V value) {
   if (c->failed)
     return;
   Prop *p = define(c, obj, key);
@@ -344,7 +344,7 @@ FN(split) {
       ARG(1).tag == UNDEF ? UINT32_MAX : (uint32_t)integer(tonumber(c, a[1]));
   if (s.tag != STR || c->failed)
     return JS_EXCEPTION;
-  if (sep.tag == OBJ && own(c, sep, "source") && own(c, sep, "exec"))
+  if (sep.tag == OBJ && sep.o->kind == REGEX_OBJECT)
     return regex_split(c, s, sep, limit);
   V out = array(c);
   if (sep.tag != UNDEF)
