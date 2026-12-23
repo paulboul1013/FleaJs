@@ -368,3 +368,39 @@ same([Special.name, new Special().size, Object.keys(new Registry()), Object.keys
 let Unnamed = class { static known = this.name; }, Method = class { static name() { return "method"; } };
 same([Unnamed.known, Method.name()].join(), "Unnamed,method");
 same(thrown(() => class { static ["proto" + "type"] = 1; }), "TypeError");
+
+// Only the code of a class can use its private names. To everything else, what
+// they hold is not there.
+class Account {
+  #balance = 0; #log = []; static #count = 0; name = "account"
+  constructor() { this.#id = ++Account.#count; }
+  #id;
+  deposit(n) { this.#check(n); this.#balance += n; this.#log.push(n); return this; }
+  #check(n) { if (n <= 0) throw new RangeError("bad amount"); }
+  get #double() { return this.#balance * 2; }
+  set #double(n) { this.#balance = n / 2; }
+  twice() { this.#double++; return this.#double; }
+  swap() { [this.#balance, this.#id] = [this.#id, this.#balance]; return `${this.#id} ${this.#balance}`; }
+  all() { let s = ""; for (const n of this.#log) s += `${n}${this.#log.length}`; return s; }
+  static read(o) { return o.#balance; }
+  static maybe(o) { return o?.#balance; }
+  static owns(o) { return #balance in o && !(#balance in {}); }
+  static get count() { return this.#count; }
+  static spoil(o) { o.#check = 1; }
+}
+let account = new Account().deposit(5).deposit(7);
+same([Account.read(account), account.twice(), account.swap(), account.all(), Account.count].join(), "12,25,12.5 1,5272,1");
+same([Account.owns(account), Account.owns({}), Account.maybe(), thrown(() => account.deposit(0))].join(), "true,false,,RangeError");
+same([Object.keys(account), JSON.stringify(account), "#balance" in account, account["#balance"], account.hasOwnProperty("#id")].join(), 'name,{"name":"account"},false,,false');
+same([{}, 5, undefined, Object.create(account)].map(o => thrown(() => Account.read(o))).join(), "TypeError,TypeError,TypeError,TypeError");
+same([() => Account.owns(5), () => Account.spoil(account), () => (class extends Account {}).count].map(thrown).join(), "TypeError,TypeError,TypeError");
+
+// Each class has its own names, even one that comes from the same text.
+let marked = Base => class extends Base { #mark = Base.name; static has(o) { return #mark in o; } mark() { return this.#mark; } };
+let First = marked(Point), Second = marked(First), twice = new Second(1);
+same([twice.mark(), First.prototype.mark.call(twice), First.has(twice), Second.has(new First(1))].join(), ",Point,true,false");
+class Passing { constructor(o) { return o; } }
+class Stamp extends Passing { #stamp = 1; static read(o) { return o.#stamp; } }
+let stamped = {};
+new Stamp(stamped);
+same([Stamp.read(stamped), thrown(() => new Stamp(stamped)), Object.keys(stamped).length].join(), "1,TypeError,0");

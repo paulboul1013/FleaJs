@@ -37,6 +37,7 @@ typedef enum {
                // through fn, which sets its fields
   OP_MEMBER,   // base,key,value -> base. Add to a prototype, the class below
                // it, or an object that gets a field. i=flags
+  OP_PRIVATE,  // make private names, which the current scope keeps
   OP_HOME,     // function -> function, which finds super above the object that
                // is i below it on the stack
   OP_SUPER,    // args... -> this. Construct what the class extends. i as in NEW
@@ -76,7 +77,7 @@ typedef enum {
   OP_SAME,
   OP_NOT_SAME,
   OP_INSTANCEOF,
-  OP_IN,
+  OP_IN, // i=1 has a private name on the left
   OP_PLUS,
   OP_NEG,
   OP_BITNOT,
@@ -110,10 +111,12 @@ enum {
   SETTER = 2,
   FIELD = 4,
   NAMED = 8, // the field holds a new function, which takes the name of its key
-  STATIC = 16
+  STATIC = 16,
+  HIDDEN = 32 // the key is a private name
 };
-// How GET, SET, DEL and METHOD, with i, and UPDATE, with n, look for a key.
-enum { ABOVE = 1 }; // where super does, for the base this
+// How GET, SET, DEL and METHOD, with i, and UPDATE, with n, look for a key:
+// where super does, for the base this, or as a private name.
+enum { ABOVE = 1, PRIVATE = 2 };
 typedef enum {
   FUNCTION,
   CLASS, // the constructor of one, which only new can call
@@ -131,7 +134,7 @@ typedef struct {
     double n;
     char *s;
     Code *fn;
-    Obj **names; // of ENTER and BODY, up to a NULL, held by their DEFs
+    Obj **names; // of ENTER, BODY and PRIVATE, up to a NULL. Others hold them
   };
 } Ins; // STR s, i=length or literal, REGEX s=pattern\0flags\0, BOOL i=value,
        // CALL/NEW i=argc, LOAD/STORE/DEF/UPDATE literal=variable name

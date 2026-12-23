@@ -29,7 +29,7 @@ typedef struct Finally {
   int entries, scope, tries;
   bool ways[LEAVE_LOOP + 2 * NESTING + 2];
 } Finally;
-typedef enum { END, ID, NUMBER, STRING, PUNCT } Kind;
+typedef enum { END, ID, PRIVATE_ID, NUMBER, STRING, PUNCT } Kind;
 typedef struct {
   const char *start, *next, *previous; // end of the token before
   int line;
@@ -64,7 +64,8 @@ enum {
   PARAM,
   CAUGHT,         // the only name of a catch clause
   BLOCK_FUNCTION, // elsewhere a function is a VAR
-  OWN_NAME        // of a function expression, which any other replaces
+  OWN_NAME,       // of a function expression, which any other replaces
+  PRIVATE_NAME
 };
 typedef struct Symbol {
   struct Symbol *prev, *allocated;
@@ -72,6 +73,7 @@ typedef struct Symbol {
   Obj *name;
   int kind, position; // the number of instructions before it
   bool unset;         // until its DEF has run
+  int access;         // of a private name: GETTER, SETTER, STATIC
   Type type, inferred;
   bool annotated;
   Signature signature;
@@ -96,6 +98,7 @@ typedef struct {
   Loop *loop;
   Finally *finally;
   Symbol *symbols, *vars, *allocated; // vars has those of kind VAR
+  Symbol *wanted; // private names used before any class around declares them
   Type value;
   Signature callee, current;
   bool returned;
@@ -199,6 +202,10 @@ static double number(Parser *p, const char **s) {
     error(p, "invalid number");
   return x;
 }
+static bool starts_name(const char *s) {
+  return isalpha((unsigned char)*s) || *s == '_' || *s == '$' ||
+         (unsigned char)*s >= 128;
+}
 static void advance(Parser *p) {
   Token *t = &p->t;
   const char *s = t->next;
@@ -234,9 +241,8 @@ static void advance(Parser *p) {
   t->start = s;
   if (!*s)
     t->kind = END;
-  else if (isalpha((unsigned char)*s) || *s == '_' || *s == '$' ||
-           (unsigned char)*s >= 128) {
-    t->kind = ID;
+  else if (starts_name(s) || (*s == '#' && starts_name(s + 1))) {
+    t->kind = *s == '#' ? PRIVATE_ID : ID;
     do
       s++;
     while (isalnum((unsigned char)*s) || *s == '_' || *s == '$' ||
@@ -644,9 +650,10 @@ static void body(Parser *p) {
   while (!eat(p, "}"))
     statement(p);
 }
-// List the names in the current scope that start out unset, or only parameters
-// among them or only others. Of p->vars, list all.
-static Obj **unset_names(Parser *p, Symbol *from, bool params, bool others) {
+// List the names in the current scope that start out unset, of the given sorts,
+// or its private names. Of p->vars, list all.
+enum { PARAMETERS = 1, VARIABLES = 2, PRIVATES = 4 };
+static Obj **scope_names(Parser *p, Symbol *from, int sorts) {
   Obj **names = NULL;
   for (int round = 0, n = 0; round < 2; round++) {
     if (round) {
@@ -656,14 +663,17 @@ static Obj **unset_names(Parser *p, Symbol *from, bool params, bool others) {
       names[n] = NULL;
     }
     for (Symbol *s = from; s && s->owner == p->code && s->scope == p->scope;
-         s = s->prev)
-      if ((s->unset || s->kind == VAR) &&
-          (s->kind == PARAM ? params : others)) {
+         s = s->prev) {
+      int sort = s->kind == PARAM          ? PARAMETERS
+                 : s->kind == PRIVATE_NAME ? PRIVATES
+                                           : VARIABLES;
+      if ((s->unset || s->kind == VAR || sort == PRIVATES) && sorts & sort) {
         if (round)
           names[--n] = s->name;
         else
           n++;
       }
+    }
   }
   return names;
 }
@@ -875,9 +885,10 @@ static Signature function(Parser *p, const char *start, Obj *name, Role role,
   }
   f->source = start;
   f->length = (int)(p->t.previous - start);
-  f->names = unset_names(p, p->symbols, true, !prologue);
+  f->names =
+      scope_names(p, p->symbols, PARAMETERS | (prologue ? 0 : VARIABLES));
   if (prologue) {
-    Obj **names = unset_names(p, p->symbols, false, true);
+    Obj **names = scope_names(p, p->symbols, VARIABLES);
     f->ins[prologue - 1].names = names;
     if (!names && !f->split)
       f->ins[prologue - 1].op = OP_NOP;
@@ -1138,6 +1149,54 @@ static void collection(Parser *p, bool arr) {
     }
   }
 }
+// Push a private name that a class declares here or around here, perhaps later.
+static void private_name(Parser *p) {
+  Obj *name = share(p, p->t.start, p->t.next - p->t.start);
+  if (!p->strict)
+    error(p, "private name outside a class");
+  if (!name->symbol) {
+    Symbol *s = resize(p, NULL, sizeof *s);
+    *s = (Symbol){.prev = p->wanted,
+                  .allocated = p->allocated,
+                  .name = name,
+                  .position = p->t.line};
+    p->allocated = p->wanted = s;
+  }
+  emit_name(p, OP_LOAD, 0, name);
+  advance(p);
+}
+// A getter and a setter can share a name if both are static or neither is.
+static void declare_private(Parser *p, int access) {
+  Obj *name = share(p, p->t.start, p->t.next - p->t.start);
+  if (!strcmp(name->str, "#constructor"))
+    error(p, "private name #constructor");
+  Symbol *s = name->symbol;
+  if (s && s->owner == p->code && s->scope == p->scope) {
+    int pair = GETTER | SETTER;
+    if (!(access & pair) || !(s->access & pair) || (s->access ^ access) != pair)
+      repeated(p, name);
+    s->access |= access;
+    return;
+  }
+  bind_type(p, name, TY_ANY, PRIVATE_NAME)->access = access;
+}
+// Forget the names wanted since then that are declared by now. Report the rest
+// if there is no class left to declare them.
+static void settle_wanted(Parser *p, Symbol *before) {
+  for (Symbol **s = &p->wanted; *s != before;)
+    if ((*s)->name->symbol)
+      *s = (*s)->prev;
+    else
+      s = &(*s)->prev;
+  if (p->strict || !p->wanted)
+    return;
+  char text[128];
+  snprintf(text, sizeof text,
+           "Private field '%s' must be declared in an enclosing class",
+           p->wanted->name->str);
+  p->t.line = p->wanted->position;
+  error(p, text);
+}
 // The instructions of a class that hold its functions. Those for its fields
 // come with the first field.
 typedef struct {
@@ -1157,7 +1216,7 @@ static Outer open_fields(Parser *p, const Class *k, bool fixed) {
   return outer;
 }
 // Compile a field with the key on the stack.
-static void field(Parser *p, const Class *k, bool fixed, bool constant) {
+static void field(Parser *p, const Class *k, int flags, bool constant) {
   Obj *key = constant ? last(p)->literal : NULL;
   if (!constant) { // find the key now and keep it as a variable
     char text[16];
@@ -1166,7 +1225,7 @@ static void field(Parser *p, const Class *k, bool fixed, bool constant) {
     op(p, OP_TEXT);
     define_name(p, CONST, key);
   }
-  Outer outer = open_fields(p, k, fixed);
+  Outer outer = open_fields(p, k, flags & STATIC);
   if (constant) {
     op(p, OP_NOP);
     *last(p) = outer.code->ins[--outer.code->count];
@@ -1181,7 +1240,8 @@ static void field(Parser *p, const Class *k, bool fixed, bool constant) {
     error(p, "arguments in the field of a class");
   if (constant && key)
     name_function(p, before, key);
-  emit(p, OP_MEMBER, FIELD | (nameless(p, before) ? NAMED : 0), NULL);
+  flags = FIELD | (flags & HIDDEN) | (nameless(p, before) ? NAMED : 0);
+  emit(p, OP_MEMBER, flags, NULL);
   close_code(p, &outer);
   semi(p);
 }
@@ -1203,15 +1263,21 @@ static void member(Parser *p, const Class *k) {
     return;
   }
   Token at = p->t;
-  int kind = access(p);
-  bool constant, computed = is(p, "[");
-  property_key(p, &constant);
+  int kind = access(p) | (fixed ? STATIC : 0);
+  bool constant = true, computed = is(p, "[");
+  if (p->t.kind == PRIVATE_ID) {
+    declare_private(p, kind);
+    private_name(p);
+    kind |= HIDDEN;
+  } else
+    property_key(p, &constant);
+  bool accessor = kind & (GETTER | SETTER);
   Obj *name = constant && !computed ? last(p)->literal : NULL;
-  bool field_only = !kind && !is(p, "(");
+  bool field_only = !accessor && !is(p, "(");
   if (fixed && name && !strcmp(name->str, "prototype"))
     error(p, "a class has its own prototype");
   if (name && !strcmp(name->str, "constructor") && (!fixed || field_only)) {
-    if (kind || field_only)
+    if (accessor || field_only)
       error(p, "a constructor is no accessor or field");
     if (p->code->ins[k->class].fn)
       error(p, "a class has only one constructor");
@@ -1222,10 +1288,13 @@ static void member(Parser *p, const Class *k) {
     return;
   }
   if (field_only) {
-    field(p, k, fixed, constant);
+    field(p, k, kind, constant);
     return;
   }
-  kind |= fixed ? STATIC : 0;
+  if (kind & HIDDEN && !fixed) { // the objects get it with the fields
+    Outer outer = open_fields(p, k, false);
+    close_code(p, &outer);
+  }
   method(p, at.start, kind, constant);
   emit(p, OP_MEMBER, kind, NULL);
 }
@@ -1253,6 +1322,8 @@ static void class(Parser *p, const char *start, Obj *name) {
   bool subclass = eat(p, "extends");
   if (subclass)
     expr(p, 15);
+  Symbol *wanted = p->wanted;
+  int privates = op(p, OP_NOP);
   k.class = emit(p, OP_CLASS, subclass, NULL);
   k.init = op(p, OP_NOP);
   expect(p, "{");
@@ -1286,9 +1357,16 @@ static void class(Parser *p, const char *start, Obj *name) {
     op(p, OP_POP);
     op(p, OP_POP);
   }
+  p->strict = strict;
+  settle_wanted(p, wanted);
+  Obj **names = scope_names(p, p->symbols, PRIVATES);
+  if (names) {
+    p->code->ins[privates].op = OP_PRIVATE;
+    p->code->ins[privates].names = names;
+    p->code->ins[p->scope - 1].op = OP_ENTER;
+  }
   leave(p);
   p->depth--;
-  p->strict = strict;
   p->anonymous.in = p->code;
   p->anonymous.class = f;
   p->anonymous.start = before;
@@ -1343,6 +1421,8 @@ static Op primary(Parser *p) {
     Op target = expr(p, 15);
     if (target != OP_GET && target != OP_CHAIN)
       error(p, "delete requires property");
+    if (last(p)->i == PRIVATE)
+      error(p, "private names cannot be deleted");
     last(p)->op = OP_DEL;
     if (target == OP_CHAIN) {
       int end = op(p, OP_DEFAULT); // nothing there to delete
@@ -1453,8 +1533,12 @@ static Op primary(Parser *p) {
     bool optional = eat(p, "?.");
     if (optional && !is(p, "("))
       chain = emit(p, OP_CHAIN, chain, NULL);
-    if (optional ? p->t.kind == ID : eat(p, ".")) {
-      emit_key(p, id(p));
+    if (optional ? p->t.kind == ID || p->t.kind == PRIVATE_ID : eat(p, ".")) {
+      if (p->t.kind == PRIVATE_ID && !how) {
+        private_name(p);
+        how = PRIVATE;
+      } else
+        emit_key(p, id(p));
       emit(p, OP_GET, how, NULL);
       how = 0;
       ref = OP_GET;
@@ -1582,6 +1666,13 @@ static Op expr(Parser *p, int min) {
     pattern(p, -1);
     p->t = after;
     p->value = TY_ANY;
+    p->callee = (Signature){0};
+  } else if (p->t.kind == PRIVATE_ID && min <= 10) {
+    private_name(p);
+    expect(p, "in");
+    expr(p, 11);
+    emit(p, OP_IN, 1, NULL);
+    p->value = TY_BOOLEAN;
     p->callee = (Signature){0};
   } else
     ref = primary(p);
@@ -1889,7 +1980,7 @@ static void scope(Parser *p) {
   p->scope = emit(p, OP_NOP, p->scope, NULL) + 1;
 }
 static void leave(Parser *p) {
-  Obj **names = unset_names(p, p->symbols, true, true);
+  Obj **names = scope_names(p, p->symbols, PARAMETERS | VARIABLES);
   if (names)
     p->code->ins[p->scope - 1].names = names;
   Symbol *outer = p->symbols;
@@ -1955,7 +2046,7 @@ static void loop_body(Parser *p, int next, bool post) {
   p->loop = loop.outer;
 }
 static void for_each(Parser *p, int kind, Token head, bool values) {
-  Obj *items = share(p, "#items", 6), *index = share(p, "#index", 6);
+  Obj *items = share(p, ".items", 6), *index = share(p, ".index", 6);
   expr(p, 1);
   expect(p, ")");
   op(p, values ? OP_ITEMS : OP_KEYS);
@@ -2154,7 +2245,8 @@ static void catch_clause(Parser *p) {
     if (!simple) {
       // A pattern must not see what the block declares, which still may not
       // repeat its names. So they move to the scope of the block from here on.
-      p->code->ins[caught - 1].names = unset_names(p, p->symbols, true, true);
+      p->code->ins[caught - 1].names =
+          scope_names(p, p->symbols, PARAMETERS | VARIABLES);
       scope(p);
       for (Symbol *s = p->symbols;
            s && s->owner == p->code && s->scope == caught; s = s->prev) {
@@ -2177,7 +2269,7 @@ static void block(Parser *p) {
 // Every way out of the statement enters the block with a value and the way.
 // Both are kept in a scope, so that leaving the block early drops them.
 static void finally_block(Parser *p, Finally *f) {
-  Obj *value = share(p, "#value", 6), *way = share(p, "#way", 4);
+  Obj *value = share(p, ".value", 6), *way = share(p, ".way", 4);
   bool discard = p->discard;
   scope(p);
   define_name(p, LET, way);
@@ -2371,8 +2463,8 @@ static bool parse(Parser *p, const char *src, size_t len) {
   advance(p);
   while (p->t.kind != END)
     statement(p);
-  p->code->names = unset_names(p, p->symbols, true, true);
-  p->code->vars = unset_names(p, p->vars, true, true);
+  p->code->names = scope_names(p, p->symbols, PARAMETERS | VARIABLES);
+  p->code->vars = scope_names(p, p->vars, VARIABLES);
   hoist_declarations(p, 0);
   return true;
 }

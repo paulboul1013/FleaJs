@@ -183,9 +183,37 @@ static V invoke(Ctx *c, V fn, V self, int argc, V *args, bool making) {
 V call(Ctx *c, V fn, V self, int argc, V *args) {
   return invoke(c, fn, self, argc, args, false);
 }
+// A private name is a string that is not the shared one for its text, so no
+// other key equals it. What it holds is hidden and belongs to the object alone.
+static Prop *find_private(Ctx *c, V v, Key key, const char *use) {
+  Prop *p = c->failed ? NULL : own_key(v, key);
+  if (!p)
+    JS_ThrowTypeError(
+        c,
+        "Cannot %s private member %s of an object whose class did not "
+        "declare it",
+        use, key_name(key)->str);
+  return p;
+}
+static void add_private(Ctx *c, V v, Prop private) {
+  if (own_key(v, private.key)) {
+    JS_ThrowTypeError(c, "Cannot initialize %s twice on the same object",
+                      key_name(private.key)->str);
+    return;
+  }
+  Prop *p = define_key(c, v, private.key);
+  if (p)
+    *p = private;
+}
+// Give a new object the private methods of its class, which are kept by the
+// function that sets the fields, and call that.
 static void set_fields(Ctx *c, V class, V self) {
-  if (class.o->self.tag == OBJ)
-    call(c, class.o->self, self, 0, NULL);
+  V fields = class.o->self;
+  if (fields.tag != OBJ)
+    return;
+  for (int i = 0; i < fields.o->count && !c->failed; i++)
+    add_private(c, self, fields.o->props[i]);
+  call(c, fields, self, 0, NULL);
 }
 // Give self, or the object that the constructor returns instead.
 V construct(Ctx *c, V fn, V self, int argc, V *args) {
@@ -220,14 +248,39 @@ static V above(Ctx *c, V env) {
   return variable(c, env, c->home)->value.o->proto;
 }
 static V find(Ctx *c, V env, int how, V base, Key key) {
+  if (how == PRIVATE) {
+    Prop *p = find_private(c, base, key, "read");
+    if (!p)
+      return JS_EXCEPTION;
+    if (!p->accessor)
+      return p->value;
+    return p->get.tag == OBJ
+               ? call(c, p->get, base, 0, NULL)
+               : JS_ThrowTypeError(c, "'%s' was defined without a getter",
+                                   key_name(key)->str);
+  }
   return how ? get_above(c, above(c, env), key, base) : get_key(c, base, key);
+}
+static void change_private(Ctx *c, V base, Key key, V x) {
+  Prop *p = find_private(c, base, key, "write");
+  if (!p)
+    return;
+  if (p->accessor && p->set.tag == OBJ)
+    call(c, p->set, base, 1, &x);
+  else if (p->accessor || p->readonly)
+    JS_ThrowTypeError(c, "'%s' cannot be assigned", key_name(key)->str);
+  else
+    p->value = x;
 }
 static void change(Ctx *c, const Code *code, V env, int how, V base, Key key,
                    V x) {
-  insist(c, code,
-         how ? put_above(c, above(c, env), key, base, x)
-             : put_key(c, base, key, x),
-         key);
+  if (how == PRIVATE)
+    change_private(c, base, key, x);
+  else
+    insist(c, code,
+           how ? put_above(c, above(c, env), key, base, x)
+               : put_key(c, base, key, x),
+           key);
 }
 // Make a class, which extends the parent if there is one.
 static V make_class(Ctx *c, Code *code, V env, V *extended) {
@@ -469,7 +522,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     case OP_GET:
     case OP_METHOD:
     case OP_DEL: {
-      Key key = value_key(c, POP());
+      Key key = n == PRIVATE ? name_key(POP().o) : value_key(c, POP());
       if (!key.bits)
         break;
       a = POP();
@@ -487,7 +540,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     }
     case OP_SET: {
       x = POP();
-      Key key = value_key(c, POP());
+      Key key = n == PRIVATE ? name_key(POP().o) : value_key(c, POP());
       a = POP();
       if (key.bits)
         change(c, code, env, n, a, key, x);
@@ -528,18 +581,31 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       x.o->self = TOP;
       stack[sp - 2].o->self = x;
       break;
+    case OP_PRIVATE:
+      for (Obj **name = in.names; *name && !c->failed; name++) {
+        x = string(c, (*name)->str, (*name)->len);
+        Prop *p = define_key(c, env, name_key(*name));
+        if (p)
+          p->value = x;
+      }
+      break;
     case OP_MEMBER: {
       x = POP();
-      Key key = value_key(c, POP());
+      Key key = n & HIDDEN ? name_key(POP().o) : value_key(c, POP());
       if (!(n & FIELD) || n & NAMED)
         name_closure(c, x, n & GETTER ? "get " : n & SETTER ? "set " : "", key);
-      Prop *p = define_member(c, n & STATIC ? stack[sp - 2] : TOP, key);
+      if (n & HIDDEN && n & FIELD) {
+        add_private(c, TOP, (Prop){.key = key, .value = x, .hidden = true});
+        break;
+      }
+      a = n & STATIC ? stack[sp - 2] : n & HIDDEN ? stack[sp - 2].o->self : TOP;
+      Prop *p = define_member(c, a, key);
       if (!p)
         break;
       if (n & (GETTER | SETTER))
         define_accessor(p, n & SETTER, x);
       else
-        *p = (Prop){.key = p->key, .value = x};
+        *p = (Prop){.key = p->key, .value = x, .readonly = n & HIDDEN};
       p->hidden = !(n & FIELD);
       break;
     }
@@ -659,6 +725,18 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       NUMERIC(OP_NE, boolean(a.n != b.n));
       NUMERIC(OP_SAME, boolean(a.n == b.n));
       NUMERIC(OP_NOT_SAME, boolean(a.n != b.n));
+    case OP_IN:
+      if (!n)
+        goto generic;
+      b = POP();
+      a = POP();
+      if (b.tag != OBJ)
+        JS_ThrowTypeError(c,
+                          "Cannot use 'in' operator to search for '%s' in a "
+                          "value that is no object",
+                          a.o->str);
+      PUSH(boolean(own_key(b, name_key(a.o))));
+      break;
     generic:
     case OP_MOD:
     case OP_POW:
@@ -669,7 +747,6 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     case OP_SHR:
     case OP_USHR:
     case OP_INSTANCEOF:
-    case OP_IN:
       b = POP();
       a = POP();
       PUSH(binary(c, in.op, a, b, in.line));
@@ -762,7 +839,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
         if (a.tag == UNDEF)
           fail(c, "ReferenceError", "%s is not defined", in.literal->str);
       } else {
-        key = value_key(c, POP());
+        key = how == PRIVATE ? name_key(POP().o) : value_key(c, POP());
         a = POP();
         if (!key.bits)
           break;
