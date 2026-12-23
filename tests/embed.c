@@ -318,6 +318,13 @@ int main(void) {
   v = eval(c, "let had = 'late' in globalThis; let late = 1;"
               "const app = globalThis.app || 8; !had && app === 7");
   CHECK(JS_IsBool(v) && JS_ToBool(c, v));
+  // It takes over even if the script itself has fixed that property by then.
+  v = eval(c, "Object.defineProperty(globalThis, 'pin', {value: 1});"
+              "Object.defineProperty(globalThis, 'made', {get() { return 1; },"
+              "set() { throw 'called'; }}); let was = globalThis.pin;"
+              "let pin = 2; const made = 3; pin++;"
+              "was === 1 && pin === 3 && made === 3");
+  CHECK(JS_IsBool(v) && JS_ToBool(c, v));
   // If that never happens, nothing can use the name or declare it again.
   CHECK(JS_IsException(eval(c, "let never = missing;")));
   JS_FreeValue(c, JS_GetException(c));

@@ -81,7 +81,7 @@ static void set_up(Ctx *c, Code *code, V env, const Ins *in, V *value) {
     return;
   if (p->constant)
     JS_ThrowTypeError(c, "constant '%s' redeclared", in->literal->str);
-  else if ((p->accessor || p->readonly) && (in->i == 2 || p->fixed))
+  else if ((p->accessor || p->readonly) && in->i == 2)
     put_key(c, env, key, *value); // a global that is not a plain variable
   else
     *p = (Prop){.key = key,
