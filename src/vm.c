@@ -238,7 +238,7 @@ static bool constructs(Ctx *c, V fn) {
                     : fn.o->host || own(c, fn, "prototype");
 }
 // Compatible mode leaves out errors that code in a class still expects.
-static void insist(Ctx *c, const Code *code, int changed, Key key) {
+static inline void insist(Ctx *c, const Code *code, int changed, Key key) {
   if (!changed && code->strict)
     JS_ThrowTypeError(c, "cannot change '%s'",
                       key_chars(key, (char[KEY_CHARS]){0}));
@@ -247,7 +247,7 @@ static void insist(Ctx *c, const Code *code, int changed, Key key) {
 static V above(Ctx *c, V env) {
   return variable(c, env, c->home)->value.o->proto;
 }
-static V find(Ctx *c, V env, int how, V base, Key key) {
+static V find_special(Ctx *c, V env, int how, V base, Key key) {
   if (how == PRIVATE) {
     Prop *p = find_private(c, base, key, "read");
     if (!p)
@@ -259,7 +259,11 @@ static V find(Ctx *c, V env, int how, V base, Key key) {
                : JS_ThrowTypeError(c, "'%s' was defined without a getter",
                                    key_name(key)->str);
   }
-  return how ? get_above(c, above(c, env), key, base) : get_key(c, base, key);
+  return get_above(c, above(c, env), key, base);
+}
+// Most lookups are ordinary, so they go straight to the object.
+static inline V find(Ctx *c, V env, int how, V base, Key key) {
+  return how ? find_special(c, env, how, base, key) : get_key(c, base, key);
 }
 static void change_private(Ctx *c, V base, Key key, V x) {
   Prop *p = find_private(c, base, key, "write");
@@ -272,8 +276,8 @@ static void change_private(Ctx *c, V base, Key key, V x) {
   else
     p->value = x;
 }
-static void change(Ctx *c, const Code *code, V env, int how, V base, Key key,
-                   V x) {
+static inline void change(Ctx *c, const Code *code, V env, int how, V base,
+                          Key key, V x) {
   if (how == PRIVATE)
     change_private(c, base, key, x);
   else
@@ -420,10 +424,10 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
         break;
       stack = s;
     }
-    Ins in = code->ins[pc++];
-    int n = in.i;
+    Ins *in = &code->ins[pc++];
+    int n = in->i;
     V a, b, x;
-    switch (in.op) {
+    switch (in->op) {
     case OP_UNDEF:
       PUSH(JS_UNDEFINED);
       break;
@@ -434,24 +438,24 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       PUSH(boolean(n));
       break;
     case OP_NUM:
-      PUSH(num(in.n));
+      PUSH(num(in->n));
       break;
     case OP_STR:
-      if (!in.literal) {
-        V literal = string(c, in.s, (size_t)n);
+      if (!in->literal) {
+        V literal = string(c, in->s, (size_t)n);
         if (literal.tag != STR)
           break;
-        code->ins[pc - 1].literal = in.literal = root(literal).o;
+        in->literal = root(literal).o;
       }
-      PUSH(((V){.tag = STR, .o = in.literal}));
+      PUSH(((V){.tag = STR, .o = in->literal}));
       break;
     case OP_REGEX:
-      a = str(c, in.s);
-      b = str(c, in.s + strlen(in.s) + 1);
+      a = str(c, in->s);
+      b = str(c, in->s + strlen(in->s) + 1);
       PUSH(regex_new(c, a, b));
       break;
     case OP_FN:
-      PUSH(closure(c, in.fn, env, self));
+      PUSH(closure(c, in->fn, env, self));
       break;
     case OP_THIS:
       PUSH(self);
@@ -468,15 +472,15 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       break;
     case OP_ENTER:
       env = scope(c, env);
-      declare(c, env, in.names);
+      declare(c, env, in->names);
       break;
     case OP_LEAVE:
       env = env.o->env;
       break;
     case OP_BODY:
-      if (in.i)
+      if (in->i)
         env = local = scope(c, env);
-      declare(c, env, in.names);
+      declare(c, env, in->names);
       break;
     case OP_SWAP:
       a = POP();
@@ -485,11 +489,11 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       PUSH(b);
       break;
     case OP_LOAD: {
-      Prop *p = variable(c, env, name_key(in.literal));
+      Prop *p = variable(c, env, name_key(in->literal));
       a = JS_UNDEFINED;
       if (!p) {
         if (!n)
-          fail(c, "ReferenceError", "%s is not defined", in.literal->str);
+          fail(c, "ReferenceError", "%s is not defined", in->literal->str);
       } else if (p->get.tag == UNDEF)
         a = p->value;
       else {
@@ -501,17 +505,17 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       break;
     }
     case OP_STORE: {
-      Key key = name_key(in.literal);
+      Key key = name_key(in->literal);
       a = resolve(c, env, key);
       if (a.tag == UNDEF && (!c->compat || code->strict))
-        fail(c, "ReferenceError", "%s is not defined", in.literal->str);
+        fail(c, "ReferenceError", "%s is not defined", in->literal->str);
       else
         insist(c, code, put_key(c, a.tag == UNDEF ? c->global : a, key, TOP),
                key);
       break;
     }
     case OP_DEF:
-      set_up(c, code, n >= 2 ? local : env, &in, &TOP);
+      set_up(c, code, n >= 2 ? local : env, in, &TOP);
       break;
     case OP_OBJ:
       PUSH(object(c, c->object_proto));
@@ -526,11 +530,11 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       if (!key.bits)
         break;
       a = POP();
-      if (in.op == OP_METHOD)
+      if (in->op == OP_METHOD)
         PUSH(a);
-      if (in.op == OP_DEL && n)
+      if (in->op == OP_DEL && n)
         fail(c, "ReferenceError", "cannot delete a property of super");
-      else if (in.op == OP_DEL) {
+      else if (in->op == OP_DEL) {
         int gone = del(c, a, key);
         insist(c, code, gone, key);
         PUSH(boolean(gone > 0));
@@ -567,7 +571,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     case OP_CLASS: {
       if (n)
         a = POP();
-      x = make_class(c, in.fn, env, n ? &a : NULL);
+      x = make_class(c, in->fn, env, n ? &a : NULL);
       if (c->failed)
         break;
       PUSH(x);
@@ -575,14 +579,14 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       break;
     }
     case OP_INIT:
-      x = closure(c, in.fn, env, JS_UNDEFINED);
+      x = closure(c, in->fn, env, JS_UNDEFINED);
       if (c->failed)
         break;
       x.o->self = TOP;
       stack[sp - 2].o->self = x;
       break;
     case OP_PRIVATE:
-      for (Obj **name = in.names; *name && !c->failed; name++) {
+      for (Obj **name = in->names; *name && !c->failed; name++) {
         x = string(c, (*name)->str, (*name)->len);
         Prop *p = define_key(c, env, name_key(*name));
         if (p)
@@ -614,7 +618,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       break;
     case OP_COPY:
       x = POP();
-      copy_fields(c, TOP, x, stack + sp - 1 - (int)in.n - n, n);
+      copy_fields(c, TOP, x, stack + sp - 1 - (int)in->n - n, n);
       break;
     case OP_APPEND:
       if (n)
@@ -631,12 +635,12 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       break;
     case OP_GATHER:
     case OP_REST: {
-      V *from = in.op == OP_REST ? args + n : stack + sp - n;
-      int count = in.op == OP_REST ? argc - n : n;
+      V *from = in->op == OP_REST ? args + n : stack + sp - n;
+      int count = in->op == OP_REST ? argc - n : n;
       a = array(c);
       for (int i = 0; i < count && !c->failed; i++)
         add_element(c, a, (size_t)i, from[i]);
-      if (in.op == OP_GATHER)
+      if (in->op == OP_GATHER)
         sp -= n;
       PUSH(a);
       break;
@@ -687,7 +691,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       sp -= n < 0 ? 0 : n;
       V *argv = stack + sp;
       b = POP();
-      if (in.op == OP_NEW) {
+      if (in->op == OP_NEW) {
         if (!constructs(c, b)) {
           JS_ThrowTypeError(c, "value is not a constructor");
           break;
@@ -698,7 +702,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
         a = object(c, p.tag == OBJ ? p : c->object_proto);
       } else
         a = POP();
-      Caller *how = in.op == OP_NEW ? construct : call;
+      Caller *how = in->op == OP_NEW ? construct : call;
       x = n < 0 ? apply(c, how, b, a, list) : how(c, b, a, n, argv);
       PUSH(x);
       break;
@@ -749,7 +753,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     case OP_INSTANCEOF:
       b = POP();
       a = POP();
-      PUSH(binary(c, in.op, a, b, in.line));
+      PUSH(binary(c, in->op, a, b, in->line));
       break;
     case OP_PLUS:
     case OP_NEG:
@@ -757,7 +761,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     case OP_NOT:
     case OP_TYPEOF:
     case OP_VOID:
-      TOP = unary(c, in.op, TOP, in.line);
+      TOP = unary(c, in->op, TOP, in->line);
       break;
     case OP_TEXT:
       TOP = tostring(c, TOP);
@@ -775,7 +779,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       break;
     case OP_DEFAULT:
     case OP_NULLISH:
-      if (TOP.tag == UNDEF || (TOP.tag == NIL && in.op == OP_NULLISH))
+      if (TOP.tag == UNDEF || (TOP.tag == NIL && in->op == OP_NULLISH))
         sp--;
       else
         pc = n;
@@ -784,10 +788,10 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       if (TOP.tag > NIL)
         break;
       pc = n;
-      if ((int)in.n & CHAIN_CALL)
+      if ((int)in->n & CHAIN_CALL)
         sp--;
       TOP = JS_UNDEFINED;
-      if ((int)in.n & CHAIN_METHOD)
+      if ((int)in->n & CHAIN_METHOD)
         PUSH(JS_UNDEFINED);
       break;
     case OP_TRY:
@@ -832,12 +836,12 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       break;
     case OP_UPDATE: {
       Key key;
-      int how = (int)in.n;
-      if (in.literal) {
-        key = name_key(in.literal);
+      int how = (int)in->n;
+      if (in->literal) {
+        key = name_key(in->literal);
         a = resolve(c, env, key);
         if (a.tag == UNDEF)
-          fail(c, "ReferenceError", "%s is not defined", in.literal->str);
+          fail(c, "ReferenceError", "%s is not defined", in->literal->str);
       } else {
         key = how == PRIVATE ? name_key(POP().o) : value_key(c, POP());
         a = POP();
@@ -846,7 +850,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       }
       b = find(c, env, how, a, key);
       if (b.tag != NUM)
-        b = unary(c, OP_PLUS, b, in.line);
+        b = unary(c, OP_PLUS, b, in->line);
       if (b.tag != NUM)
         break;
       x = num(b.n + (n > 0 ? 1 : -1));
