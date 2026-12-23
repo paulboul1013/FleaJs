@@ -255,3 +255,59 @@ early = [];
 tried(() => Shape);
 let Plain = class {}, Given = class Own { me() { return Own.name; } }, table = {Kept: class {}, ["Com" + "puted"]: class {}};
 same([early, Plain.name, Given.name, new Given().me(), typeof Own, table.Kept.name, table.Computed.name, (class {}).name].join(), "ReferenceError,ReferenceError,Plain,Own,Own,undefined,Kept,Computed,");
+
+// A class that extends another gets its methods, and can call those it
+// replaces. Super reaches them from arrow functions and object literals too.
+class Spot extends Point {
+  constructor(x, color) { super(x, x); this.color = color; }
+  sum() { return super.sum() + 1; }
+  get double() { return `${super.double} ${(() => super["sum"]())()}`; }
+  set both(v) { super.both = v + 1; }
+  mark() { super.kind = "marked"; super.count ??= 1; return this.kind; }
+}
+let spot = new Spot(3, "red");
+same([spot.sum(), spot.double, spot.color, spot.reset().sum(), spot.mark(), "kind" in Point.prototype].join(), "7,14 6,red,3,marked,false");
+same(spot instanceof Point && spot instanceof Spot && Spot.__proto__ === Point && Spot.prototype.__proto__ === Point.prototype, true);
+let speech = {__proto__: {say() { return `I am ${this.who}`; }}, who: "me", say() { return super.say() + "!"; }};
+same(speech.say() + speech.say.call({who: "you"}), "I am me!I am you!");
+class Heir extends Point {}
+function Old(x) { this.old = x; }
+Old.prototype.sum = () => "old";
+class Renewed extends Old { sum() { return super.sum() + this.old; } }
+same([new Heir(4, 5).sum(), Heir.length, new Heir(1).constructor.name, new Renewed("est").sum()].join(), "9,0,Heir,oldest");
+
+// This exists once super has been called, wherever that is.
+let kept;
+class Late extends Point {
+  constructor(when) {
+    kept = () => this;
+    if (when === "never") return;
+    if (when === "other") return {other: true};
+    if (when === "number") { super(); return 1; }
+    if (when === "early") this.x = 1;
+    const later = () => super(7);
+    same(later() === this, true);
+    if (when === "twice") super(8);
+  }
+}
+same(["never", "number", "early", "twice"].map(when => thrown(() => new Late(when))).join(), "ReferenceError,TypeError,ReferenceError,ReferenceError");
+same([new Late("other").other, new Late().x, kept().x].join(), "true,7,7");
+same([5, undefined, () => 1, speech.say].map(base => thrown(() => class extends base {})).join(), "TypeError,TypeError,TypeError,TypeError");
+class Bare extends null { constructor() { return Object.create(Bare.prototype); } }
+same(typeof new Bare().toString, "undefined");
+
+// It can extend what is built in.
+class Missing extends TypeError {
+  constructor(what) { super(`no ${what}`); this.what = what; }
+  get name() { return "Missing"; }
+}
+try { throw new Missing("key"); } catch (e) {
+  same([e, e.what, e instanceof Missing, e instanceof TypeError, e instanceof Error].join(), "Missing: no key,key,true,true,true");
+}
+class Stack extends Array { top() { return this[this.length - 1]; } }
+let stack = new Stack();
+stack.push(1, 2, 3);
+same([stack.top(), stack.length, Array.isArray(stack), stack instanceof Stack, stack].join(), "3,3,true,true,1,2,3");
+class Loud extends String { shout() { return this.toUpperCase() + "!"; } }
+class Copy extends Object { constructor(from) { super(from); } }
+same([new Loud("hey").shout(), new Loud("hey").length, new Copy(spot) === spot, new Copy(spot) instanceof Copy].join(), "HEY!,3,false,true");

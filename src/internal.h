@@ -75,6 +75,9 @@ struct JSContext {
   Obj **names; // hash table of interned strings, held weakly
   size_t name_cap, name_count;
   Key length, name;
+  // Variables that hold this in the constructor of a subclass, and the object
+  // that a method belongs to.
+  Key self, home;
   Obj *wide_owner; // the string last searched as UTF-16, until collection
   uint16_t *wide;
   unsigned depth, ticks;
@@ -126,8 +129,10 @@ const char *key_chars(Key, char buf[KEY_CHARS]);
 V key_string(Ctx *, Key);
 V get(Ctx *, V, const char *);
 V get_key(Ctx *, V, Key);
+V get_above(Ctx *, V from, Key, V self); // what self inherits from there
 int put(Ctx *, V, const char *, V);
 int put_key(Ctx *, V, Key, V);
+int put_above(Ctx *, V from, Key, V self, V);
 void add_element(Ctx *, V array, size_t, V); // whatever its prototype says
 Prop *own(Ctx *, V, const char *);
 Prop *own_key(V, Key);
@@ -153,6 +158,7 @@ V construct(Ctx *, V fn, V self, int argc, V *args); // calls a class too
 typedef V Caller(Ctx *, V fn, V self, int argc, V *args);
 V apply(Ctx *, Caller *, V fn, V self, V args); // an array or like one
 V native(Ctx *, Native, const char *name, int arity);
+V object_new(Ctx *, V self, int argc, V *args); // the function Object
 void change_function(Ctx *, V); // before its name or length may change
 V make_error(Ctx *, const char *kind, V message);
 V tostring(Ctx *, V);

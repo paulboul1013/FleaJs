@@ -40,7 +40,13 @@ static Prop *global_variable(Ctx *c, Key name) {
   return p ? p : lookup(c, c->global, name);
 }
 static void check_set(Ctx *c, Prop *p) {
-  if (p && is_unset(p))
+  if (!p || !is_unset(p))
+    return;
+  if (p->key.bits == c->self.bits)
+    fail(c, "ReferenceError",
+         "Must call super constructor in derived class before accessing 'this' "
+         "or returning from derived constructor");
+  else
     fail(c, "ReferenceError", "Cannot access '%s' before initialization",
          key_name(p->key)->str);
 }
@@ -164,7 +170,7 @@ static V invoke(Ctx *c, V fn, V self, int argc, V *args, bool making) {
       self = fn.o->self;
     else if ((self.tag == UNDEF || self.tag == NIL) && !code->strict)
       self = c->global;
-    if (code->role == CLASS && !making)
+    if ((code->role == CLASS || code->role == SUBCLASS) && !making)
       v = JS_ThrowTypeError(
           c, "Class constructor %s cannot be invoked without 'new'",
           code->name ? code->name->str : "");
@@ -177,8 +183,19 @@ static V invoke(Ctx *c, V fn, V self, int argc, V *args, bool making) {
 V call(Ctx *c, V fn, V self, int argc, V *args) {
   return invoke(c, fn, self, argc, args, false);
 }
+// Give self, or the object that the constructor returns instead.
 V construct(Ctx *c, V fn, V self, int argc, V *args) {
-  return invoke(c, fn, self, argc, args, true);
+  V x = invoke(c, fn, self, argc, args, true);
+  if (x.tag != OBJ)
+    return c->failed ? JS_EXCEPTION : self;
+  // What is built in does not know that it makes an object of a subclass.
+  if (fn.o->native && !fn.o->host &&
+      !equal(own(c, fn, "prototype")->value, self.o->proto)) {
+    if (fn.o->native == object_new)
+      return self;
+    x.o->proto = self.o->proto;
+  }
+  return x;
 }
 static bool constructs(Ctx *c, V fn) {
   if (!callable(fn))
@@ -191,6 +208,62 @@ static void insist(Ctx *c, const Code *code, int changed, Key key) {
   if (!changed && code->strict)
     JS_ThrowTypeError(c, "cannot change '%s'",
                       key_chars(key, (char[KEY_CHARS]){0}));
+}
+// Where super looks things up.
+static V above(Ctx *c, V env) {
+  return variable(c, env, c->home)->value.o->proto;
+}
+static V find(Ctx *c, V env, int how, V base, Key key) {
+  return how ? get_above(c, above(c, env), key, base) : get_key(c, base, key);
+}
+static void change(Ctx *c, const Code *code, V env, int how, V base, Key key,
+                   V x) {
+  insist(c, code,
+         how ? put_above(c, above(c, env), key, base, x)
+             : put_key(c, base, key, x),
+         key);
+}
+// Make a class, which extends the parent if there is one.
+static V make_class(Ctx *c, Code *code, V env, V *extended) {
+  V above = c->object_proto, parent = extended ? *extended : JS_NULL;
+  if (extended && parent.tag == NIL)
+    above = JS_NULL;
+  else if (extended) {
+    if (!constructs(c, parent))
+      return JS_ThrowTypeError(
+          c, "class extends a value that is not a constructor or null");
+    above = get(c, parent, "prototype");
+    if (above.tag != OBJ && above.tag != NIL)
+      return JS_ThrowTypeError(c, "class extends a value without a prototype");
+  }
+  V class = closure(c, code, env, JS_UNDEFINED);
+  Prop *p = own(c, class, "prototype");
+  if (!p)
+    return JS_EXCEPTION;
+  p->readonly = true;
+  p->value.o->proto = above;
+  if (parent.tag == OBJ)
+    class.o->proto = parent;
+  return class;
+}
+// In the constructor of a subclass, this is a variable. Until super() has run,
+// it is unset and holds the new object. Its setter is the class.
+static V call_super(Ctx *c, V env, int argc, V *args, V *list) {
+  Prop *this = variable(c, env, c->self);
+  V parent = this->set.o->proto;
+  if (!constructs(c, parent))
+    return JS_ThrowTypeError(c, "super is not a constructor");
+  V made = is_unset(this) ? this->value : object(c, this->value.o->proto);
+  made = list ? apply(c, construct, parent, made, *list)
+              : construct(c, parent, made, argc, args);
+  if (c->failed)
+    return JS_EXCEPTION;
+  this = variable(c, env, c->self);
+  if (!is_unset(this))
+    return fail(c, "ReferenceError",
+                "Super constructor may only be called once");
+  this->get = JS_UNDEFINED;
+  return this->value = made;
 }
 typedef struct {
   int pc, sp;
@@ -217,6 +290,17 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       put(c, env, "arguments", arguments);
       if (!c->failed)
         arguments.o->kind = ARGUMENTS_OBJECT;
+    }
+    if (code->needs_home && code->role != ARROW) {
+      Prop *p = define_key(c, env, c->home);
+      if (p)
+        p->value =
+            code->role == METHOD ? fn.o->self : own(c, fn, "prototype")->value;
+    }
+    if (code->role == SUBCLASS) {
+      Prop *p = define_key(c, env, c->self);
+      if (p)
+        *p = (Prop){.key = p->key, .value = self, .get = JS_NULL, .set = fn};
     }
     for (int i = 0; i < code->argc; i++)
       put_key(c, env, name_key(code->params[i]),
@@ -370,12 +454,14 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       a = POP();
       if (in.op == OP_METHOD)
         PUSH(a);
-      if (in.op == OP_DEL) {
+      if (in.op == OP_DEL && n)
+        fail(c, "ReferenceError", "cannot delete a property of super");
+      else if (in.op == OP_DEL) {
         int gone = del(c, a, key);
         insist(c, code, gone, key);
         PUSH(boolean(gone > 0));
       } else
-        PUSH(get_key(c, a, key));
+        PUSH(find(c, env, n, a, key));
       break;
     }
     case OP_SET: {
@@ -383,7 +469,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       Key key = value_key(c, POP());
       a = POP();
       if (key.bits)
-        insist(c, code, put_key(c, a, key, x), key);
+        change(c, code, env, n, a, key, x);
       PUSH(x);
       break;
     }
@@ -405,13 +491,13 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       break;
     }
     case OP_CLASS: {
-      x = closure(c, in.fn, env, JS_UNDEFINED);
-      Prop *p = own(c, x, "prototype");
-      if (!p)
+      if (n)
+        a = POP();
+      x = make_class(c, in.fn, env, n ? &a : NULL);
+      if (c->failed)
         break;
-      p->readonly = true;
       PUSH(x);
-      PUSH(p->value);
+      PUSH(own(c, x, "prototype")->value);
       break;
     }
     case OP_MEMBER: {
@@ -428,6 +514,9 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       p->hidden = true;
       break;
     }
+    case OP_HOME:
+      TOP.o->self = stack[sp - 1 - n];
+      break;
     case OP_COPY:
       x = POP();
       copy_fields(c, TOP, x, stack + sp - 1 - (int)in.n - n, n);
@@ -487,6 +576,16 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     case OP_RESULT:
       result = POP();
       break;
+    case OP_SUPER:
+      if (n < 0) {
+        x = POP();
+        a = call_super(c, env, 0, NULL, &x);
+      } else {
+        sp -= n;
+        a = call_super(c, env, n, stack + sp, NULL);
+      }
+      PUSH(a);
+      break;
     case OP_CALL:
     case OP_NEW: {
       V list = n < 0 ? POP() : JS_UNDEFINED;
@@ -506,7 +605,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
         a = POP();
       Caller *how = in.op == OP_NEW ? construct : call;
       x = n < 0 ? apply(c, how, b, a, list) : how(c, b, a, n, argv);
-      PUSH(in.op == OP_NEW && x.tag != OBJ ? a : x);
+      PUSH(x);
       break;
     }
 // Two numbers mean the same in both modes. Leave every other pair to binary.
@@ -627,6 +726,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       break;
     case OP_UPDATE: {
       Key key;
+      int how = (int)in.n;
       if (in.literal) {
         key = name_key(in.literal);
         a = resolve(c, env, key);
@@ -638,13 +738,13 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
         if (!key.bits)
           break;
       }
-      b = get_key(c, a, key);
+      b = find(c, env, how, a, key);
       if (b.tag != NUM)
         b = unary(c, OP_PLUS, b, in.line);
       if (b.tag != NUM)
         break;
       x = num(b.n + (n > 0 ? 1 : -1));
-      insist(c, code, put_key(c, a, key, x), key);
+      change(c, code, env, how, a, key, x);
       PUSH(n == 2 || n == -2 ? b : x);
       break;
     }
@@ -662,6 +762,14 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     }
   }
 done:
+  if (code->role == SUBCLASS && !c->failed && result.tag != OBJ) {
+    Prop *this = variable(c, env, c->self);
+    if (result.tag != UNDEF)
+      JS_ThrowTypeError(
+          c, "Derived constructors may only return object or undefined");
+    check_set(c, this);
+    result = this->value;
+  }
   if (boundary)
     c->threshold = previous_threshold;
   mem(c, stack, 0);

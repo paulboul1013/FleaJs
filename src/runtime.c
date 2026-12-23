@@ -154,6 +154,8 @@ void collect(Ctx *c, Obj *boundary, V *stack, int sp) {
     mark(&work, fixed[i]);
   mark_key(c->length);
   mark_key(c->name);
+  mark_key(c->self);
+  mark_key(c->home);
   for (Obj *o = c->objects; o; o = o->next)
     if (o->roots)
       mark(&work, (V){.tag = OBJ, .o = o});
@@ -202,6 +204,8 @@ Ctx *flea_new_context(JSRuntime *r, FleaMode mode) {
   c->compat = mode == FLEA_COMPAT;
   c->length = make_key(c, "length");
   c->name = make_key(c, "name");
+  c->self = make_key(c, "this");
+  c->home = make_key(c, "super");
   c->oom = str(c, "InternalError: out of memory");
   c->object_proto = object(c, JS_NULL);
   c->global = object(c, c->object_proto);

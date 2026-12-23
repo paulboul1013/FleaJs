@@ -91,7 +91,7 @@ static V box_new(Ctx *c, V v) {
   }
   return box;
 }
-FN(obj_new) {
+V object_new(Ctx *c, V self, int n, V *a) {
   UNUSED();
   V v = ARG(0);
   return v.tag == UNDEF || v.tag == NIL ? object(c, c->object_proto)
@@ -420,8 +420,12 @@ FN(arr_string) {
   return callable(fn) ? call(c, fn, self, 0, NULL) : obj_string(c, self, n, a);
 }
 
+// Finish what new makes, for a subclass too. Without new there is only v.
 static V box(V self, V proto, V v) {
-  if (self.tag == OBJ && equal(self.o->proto, proto)) {
+  V above = self.tag == OBJ ? self.o->proto : JS_NULL;
+  while (above.tag == OBJ && above.o != proto.o)
+    above = above.o->proto;
+  if (above.tag == OBJ) {
     self.o->self = v;
     self.o->kind = BOX_OBJECT;
     return self;
@@ -698,7 +702,7 @@ void builtins(Ctx *c) {
   install_fixed(c, g, "undefined", JS_UNDEFINED);
   install_fixed(c, g, "NaN", num(NAN));
   install_fixed(c, g, "Infinity", num(INFINITY));
-  V obj = constructor(c, "Object", obj_new, o);
+  V obj = constructor(c, "Object", object_new, o);
   METHOD(obj, "create", create, 2);
   METHOD(obj, "keys", keys, 1);
   METHOD(obj, "defineProperty", define_property, 3);

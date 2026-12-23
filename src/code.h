@@ -31,9 +31,13 @@ typedef enum {
   OP_COPY,     // keys...,(n others),base,value -> without value, whose fields
                // base gets, except for the i keys
   OP_PROTO,    // base,value -> base
-  OP_CLASS,    // push a new class with the constructor fn, and its prototype
+  OP_CLASS,    // push a new class with the constructor fn, and its prototype.
+               // i=1 pops what it extends first
   OP_MEMBER,   // class,prototype,key,function -> class,prototype. i=GETTER,
                // SETTER or neither
+  OP_HOME,     // function -> function, which finds super above the object that
+               // is i below it on the stack
+  OP_SUPER,    // args... -> this. Construct what the class extends. i as in NEW
   OP_APPEND,   // array,value -> array. i=1 appends a hole instead of a value
   OP_SPREAD,   // array,items -> array
   OP_GATHER,   // i values -> array
@@ -100,9 +104,12 @@ typedef enum {
 // The value is a function above its receiver, or both must be left undefined.
 enum { CHAIN_CALL = 1, CHAIN_METHOD = 2 };
 enum { GETTER = 1, SETTER = 2 };
+// How GET, SET, DEL and METHOD, with i, and UPDATE, with n, look for a key.
+enum { ABOVE = 1 }; // where super does, for the base this
 typedef enum {
   FUNCTION,
-  CLASS,  // the constructor of one, which only new can call
+  CLASS, // the constructor of one, which only new can call
+  SUBCLASS,
   METHOD, // cannot be called by new, like an arrow function
   ARROW
 } Role;
@@ -122,7 +129,7 @@ typedef struct {
 struct Code {
   Code *next, *owner;
   size_t refs;
-  bool needs_arguments, needs_name;
+  bool needs_arguments, needs_name, needs_home;
   Ins *ins;
   int count, cap;
   Obj *name, **params; // rooted

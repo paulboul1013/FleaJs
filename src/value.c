@@ -271,7 +271,7 @@ static V unreadable(Ctx *c, V v, const char *name) {
   return JS_ThrowTypeError(c, "cannot read '%s' from %s", name,
                            v.tag == NIL ? "null" : "undefined");
 }
-V get_key(Ctx *c, V v, Key key) {
+static inline V read(Ctx *c, V v, Key key, V self) {
   if (c->failed)
     return JS_EXCEPTION;
   if (v.tag == UNDEF || v.tag == NIL)
@@ -282,7 +282,11 @@ V get_key(Ctx *c, V v, Key key) {
   V from = owner(c, v, key, &p);
   if (!p)
     return from.tag == UNDEF ? JS_UNDEFINED : built_in_value(c, from, key);
-  return p->get.tag == OBJ ? call(c, p->get, v, 0, NULL) : p->value;
+  return p->get.tag == OBJ ? call(c, p->get, self, 0, NULL) : p->value;
+}
+V get_key(Ctx *c, V v, Key key) { return read(c, v, key, v); }
+V get_above(Ctx *c, V from, Key key, V self) {
+  return read(c, from, key, self);
 }
 void change_function(Ctx *c, V v) {
   Key keys[] = {c->length, c->name};
@@ -468,6 +472,12 @@ static int set_length(Ctx *c, V v, V x) {
   o->len = len;
   return len == n ? 1 : refuse(c, "cannot shorten '%s'", c->length);
 }
+static int use_setter(Ctx *c, Prop *p, V self, Key key, V x) {
+  if (p->set.tag != OBJ)
+    return refuse(c, "cannot set '%s', which has no setter", key);
+  call(c, p->set, self, 1, &x);
+  return c->failed ? -1 : 1;
+}
 int put_key(Ctx *c, V v, Key key, V x) {
   char chars[KEY_CHARS];
   if (c->failed || x.tag == EXC)
@@ -481,12 +491,8 @@ int put_key(Ctx *c, V v, Key key, V x) {
   // An inherited property has a say too, unless it is a plain one.
   Prop *p = own_key(v, key), *rule = p;
   V from = p || built_in(c, v, key) ? v : owner(c, o->proto, key, &rule);
-  if (rule && rule->accessor) {
-    if (rule->set.tag != OBJ)
-      return refuse(c, "cannot set '%s', which has no setter", key);
-    call(c, rule->set, v, 1, &x);
-    return c->failed ? -1 : 1;
-  }
+  if (rule && rule->accessor)
+    return use_setter(c, rule, v, key, x);
   if (rule && rule->constant) {
     JS_ThrowTypeError(c, "assignment to constant '%s'", key_chars(key, chars));
     return -1;
@@ -508,6 +514,20 @@ int put_key(Ctx *c, V v, Key key, V x) {
     return -1;
   p->value = x;
   return 1;
+}
+int put_above(Ctx *c, V from, Key key, V self, V x) {
+  Prop *rule = c->failed ? NULL : lookup(c, from, key);
+  if (rule && rule->accessor)
+    return use_setter(c, rule, self, key, x);
+  Prop *p = own_key(self, key);
+  if ((rule && rule->readonly) || (p && p->accessor))
+    return refuse(c, "cannot assign to read-only '%s'", key);
+  if (self.tag != OBJ || has_own_key(c, self, key))
+    return put_key(c, self, key, x);
+  // Nothing that self inherits has a say, unlike in put_key.
+  if ((p = define_key(c, self, key)))
+    p->value = x;
+  return p ? 1 : -1;
 }
 int put(Ctx *c, V v, const char *name, V x) {
   Key key = make_key(c, name);

@@ -100,6 +100,8 @@ typedef struct {
   Signature callee, current;
   bool returned;
   bool strict; // in a class
+  bool method; // or in an arrow function there, where super.x has a meaning
+  bool making; // the same for the constructor of a subclass and super()
   int conditional;
   struct {
     Code *in, *class;
@@ -741,8 +743,12 @@ static Code *new_code(Parser *p, Role role) {
 static Signature function(Parser *p, const char *start, Obj *name, Role role,
                           Obj *single) {
   Signature parent = p->current;
-  bool returned = p->returned;
+  bool returned = p->returned, method = p->method, making = p->making;
   p->returned = false;
+  if (role != ARROW) {
+    p->method = role != FUNCTION;
+    p->making = role == SUBCLASS;
+  }
   Signature sig = {0};
   Symbol **param = &sig.params;
   Symbol *saved = p->symbols, *vars = p->vars;
@@ -831,6 +837,8 @@ static Signature function(Parser *p, const char *start, Obj *name, Role role,
       check_type(p, sig.result, TY_UNDEFINED);
   }
   p->returned = returned;
+  p->method = method;
+  p->making = making;
   p->current = parent;
   f->source = start;
   f->length = (int)(p->t.previous - start);
@@ -842,8 +850,10 @@ static Signature function(Parser *p, const char *start, Obj *name, Role role,
       f->ins[prologue - 1].op = OP_NOP;
   }
   hoist_declarations(p, prologue);
-  if (role == ARROW && f->needs_arguments)
-    outer->needs_arguments = true;
+  if (role == ARROW) {
+    outer->needs_arguments |= f->needs_arguments;
+    outer->needs_home |= f->needs_home;
+  }
   drop_symbols(&p->vars, vars); // which hide parameters of the same name
   drop_symbols(&p->symbols, saved);
   p->code = outer;
@@ -1023,7 +1033,8 @@ static int access(Parser *p) {
   return modifier(p, "get") ? GETTER : modifier(p, "set") ? SETTER : 0;
 }
 // Compile a method for the key on the stack, or the given kind of accessor.
-static void method(Parser *p, const char *start, int access, bool constant) {
+// Report whether it still needs a name.
+static bool method(Parser *p, const char *start, int access, bool constant) {
   Ins *key = last(p);
   Obj *name = constant ? key->literal : NULL;
   if (constant && access) {
@@ -1037,8 +1048,11 @@ static void method(Parser *p, const char *start, int access, bool constant) {
   if (access && (sig.count != (access == SETTER) || sig.rest))
     error(p, access == SETTER ? "a setter takes one parameter"
                               : "a getter takes no parameters");
-  if (name)
-    last(p)->fn->name = hold(name);
+  Code *f = last(p)->fn;
+  f->name = name ? hold(name) : NULL;
+  if (f->needs_home)
+    emit(p, OP_HOME, 2, NULL);
+  return !name;
 }
 static void property(Parser *p) {
   Token at = p->t;
@@ -1048,6 +1062,11 @@ static void property(Parser *p) {
   if (kind) {
     method(p, at.start, kind, constant);
     emit(p, OP_ACCESSOR, kind == SETTER, NULL);
+    return;
+  }
+  if (is(p, "(")) {
+    bool unnamed = method(p, at.start, 0, constant);
+    emit(p, OP_FIELD, unnamed, NULL);
     return;
   }
   int before = p->code->count;
@@ -1060,8 +1079,6 @@ static void property(Parser *p) {
   }
   if (eat(p, ":"))
     expr(p, 2);
-  else if (is(p, "("))
-    method(p, at.start, 0, constant);
   else if (name)
     emit_name(p, OP_LOAD, 0, name);
   else
@@ -1105,12 +1122,23 @@ static void member(Parser *p, int class) {
     if (p->code->ins[class].fn)
       error(p, "a class has only one constructor");
     take(p);
-    function(p, at.start, NULL, CLASS, NULL);
+    function(p, at.start, NULL, p->code->ins[class].i ? SUBCLASS : CLASS, NULL);
     p->code->ins[class].fn = take(p).fn;
     return;
   }
   method(p, at.start, kind, constant);
   emit(p, OP_MEMBER, kind, NULL);
+}
+static Code *default_constructor(Parser *p, bool subclass) {
+  Code *outer = p->code,
+       *f = p->code = new_code(p, subclass ? SUBCLASS : CLASS);
+  if (subclass) {
+    op(p, OP_REST);
+    emit(p, OP_SUPER, -1, NULL);
+    op(p, OP_POP);
+  }
+  p->code = outer;
+  return f;
 }
 // Push a class. The name it has for itself is a constant of its own.
 static void class(Parser *p, const char *start, Obj *name) {
@@ -1121,13 +1149,16 @@ static void class(Parser *p, const char *start, Obj *name) {
   scope(p);
   if (name)
     bind_type(p, name, TY_ANY, CONST)->unset = true;
-  int class = op(p, OP_CLASS);
+  bool subclass = eat(p, "extends");
+  if (subclass)
+    expr(p, 15);
+  int class = emit(p, OP_CLASS, subclass, NULL);
   expect(p, "{");
   while (!eat(p, "}"))
     if (!eat(p, ";"))
       member(p, class);
   if (!p->code->ins[class].fn)
-    p->code->ins[class].fn = new_code(p, CLASS);
+    p->code->ins[class].fn = default_constructor(p, subclass);
   Code *f = p->code->ins[class].fn;
   f->source = start;
   f->length = (int)(p->t.previous - start);
@@ -1159,14 +1190,22 @@ static Type write_type(Ins target) {
 static void emit_update(Parser *p, Ins target, int amount) {
   if (target.op == OP_LOAD)
     emit_name(p, OP_UPDATE, amount, target.literal);
-  else
+  else {
     emit(p, OP_UPDATE, amount, NULL);
+    last(p)->n = target.i;
+  }
 }
 static void update(Parser *p, Op ref, int amount) {
   Ins ins = reference(p, ref);
   check_type(p, TY_NUMBER, write_type(ins));
   emit_update(p, ins, amount);
   advance(p);
+}
+static void emit_this(Parser *p) {
+  if (p->making)
+    emit_name(p, OP_LOAD, 0, key_name(p->c->self));
+  else
+    op(p, OP_THIS);
 }
 static Op primary(Parser *p) {
   Type value = TY_ANY;
@@ -1210,7 +1249,7 @@ static Op primary(Parser *p) {
     return ref;
   }
   bool construct = eat(p, "new");
-  int first = p->code->count, chain = -1;
+  int first = p->code->count, chain = -1, how = 0;
   const char *start = p->t.start;
   if (is(p, "(") && p->t.start >= p->plain && ahead(p, arrow_params)) {
     callee = function(p, start, NULL, ARROW, NULL);
@@ -1250,8 +1289,21 @@ static Op primary(Parser *p) {
     emit(p, OP_BOOL, is(p, "true"), NULL);
     advance(p);
   } else if (eat(p, "this"))
-    op(p, OP_THIS);
-  else if (eat(p, "null")) {
+    emit_this(p);
+  else if (eat(p, "super")) {
+    if (is(p, "(")) {
+      if (!p->making || construct)
+        error(p, "super() is only for the constructor of a subclass");
+      int n = arguments(p, callee);
+      emit(p, OP_SUPER, n, NULL);
+    } else {
+      if (!p->method || (!is(p, ".") && !is(p, "[")))
+        error(p, "super is only for what a method inherits");
+      p->code->needs_home = true;
+      emit_this(p);
+      how = ABOVE;
+    }
+  } else if (eat(p, "null")) {
     value = TY_NULL;
     op(p, OP_NULL);
   } else if (eat(p, "undefined")) {
@@ -1280,13 +1332,15 @@ static Op primary(Parser *p) {
       chain = emit(p, OP_CHAIN, chain, NULL);
     if (optional ? p->t.kind == ID : eat(p, ".")) {
       emit_key(p, id(p));
-      op(p, OP_GET);
+      emit(p, OP_GET, how, NULL);
+      how = 0;
       ref = OP_GET;
     } else if (eat(p, "[")) {
       expr(p, 1);
       expect(p, "]");
       constant_key(p);
-      op(p, OP_GET);
+      emit(p, OP_GET, how, NULL);
+      how = 0;
       ref = OP_GET;
     } else if (construct) {
       int n = is(p, "(") ? arguments(p, callee) : 0;
@@ -1426,7 +1480,7 @@ static Op expr(Parser *p, int min) {
       if (compound != OP_NOP || logical) {
         if (ref == OP_GET) {
           op(p, OP_DUP2);
-          op(p, OP_GET);
+          emit(p, OP_GET, target.i, NULL);
         } else
           emit_name(p, OP_LOAD, 0, target.literal);
       }
@@ -1442,7 +1496,7 @@ static Op expr(Parser *p, int min) {
       }
       check_type(p, write_type(target), p->value);
       if (ref == OP_GET)
-        op(p, OP_SET);
+        emit(p, OP_SET, target.i, NULL);
       else
         emit_name(p, OP_STORE, 0, target.literal);
       if (logical) {
@@ -1662,7 +1716,7 @@ static bool element(Parser *p, int kind, const Ins *fetch, int n, bool rest,
       predeclare(p, name);
     define_name(p, assigned_kind(kind, name), name);
   } else {
-    op(p, OP_SET);
+    emit(p, OP_SET, target.i, NULL);
     op(p, OP_POP);
     if (!n)
       op(p, OP_POP);

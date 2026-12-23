@@ -270,6 +270,13 @@ int main(void) {
       "class A { m",
       "class A {} class A {}",
       "class A { m(a, a) {} }",
+      "class A { constructor() { super(); } }",
+      "class A extends Object { m() { super(); } }",
+      "class A extends Object { constructor() { ({m() { super(); }}); } }",
+      "class A { m() { super; } }",
+      "class A extends { }",
+      "({a: () => super.x});",
+      "({a: function() { super.x; }});",
   };
   for (size_t i = 0; i < sizeof wrong / sizeof *wrong; i++) {
     char program[128];
