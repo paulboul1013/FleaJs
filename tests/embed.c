@@ -257,6 +257,59 @@ int main(void) {
     CHECK(JS_IsException(eval(c, unfinished[i])));
     JS_FreeValue(c, JS_GetException(c));
   }
+  // Names declared twice are found before anything runs.
+  JS_FreeValue(c, eval(c, "var ran = false;"));
+  const char *twice[] = {
+      "let a; let a;",
+      "const a = 1; let a;",
+      "let a; var a;",
+      "var a; let a;",
+      "let a; function a() {}",
+      "{ let a; { var a; } }",
+      "{ { var a; } let a; }",
+      "{ function a() {} let a; }",
+      "{ var a; function a() {} }",
+      "let {a, b: [a]} = {};",
+      "for (let i, i; ; ) ;",
+      "for (let i of []) { var i; }",
+      "switch (1) { case 1: let a; case 2: let a; }",
+      "function f(a) { let a; }",
+      "function f({a}) { const a = 1; }",
+      "(a) => { let a; };",
+      "try { } catch (e) { let e; }",
+      "try { } catch ([e]) { var e; }",
+      "function f(a, a) { }",
+      "(a, a) => 1;",
+      "function f(a, [a]) { }",
+      "({m(a, a) { }});",
+  };
+  for (size_t i = 0; i < sizeof twice / sizeof *twice; i++) {
+    char program[128];
+    snprintf(program, sizeof program, "ran = true; %s", twice[i]);
+    CHECK(JS_IsException(eval(c, program)));
+    err = JS_GetException(c);
+    message = JS_ToCString(c, err);
+    CHECK(message && strstr(message, "SyntaxError"));
+    CHECK(strstr(message, "already been declared"));
+    JS_FreeCString(c, message);
+    JS_FreeValue(c, err);
+  }
+  // So are those of an earlier script, which stay as they were.
+  JS_FreeValue(c, eval(c, "let once = 1; const fixed = 2;"));
+  const char *again[] = {"ran = true; let once = 3;",
+                         "ran = true; const once = 3;",
+                         "ran = true; let fixed = 3;", "ran = true; var once;",
+                         "ran = true; function fixed() {}"};
+  for (size_t i = 0; i < sizeof again / sizeof *again; i++) {
+    CHECK(JS_IsException(eval(c, again[i])));
+    err = JS_GetException(c);
+    message = JS_ToCString(c, err);
+    CHECK(message && strstr(message, "SyntaxError"));
+    JS_FreeCString(c, message);
+    JS_FreeValue(c, err);
+  }
+  v = eval(c, "ran === false && once === 1 && fixed === 2");
+  CHECK(JS_IsBool(v) && JS_ToBool(c, v));
   v = eval(c, "1+2");
   CHECK(JS_IsNumber(v) && v.n == 3);
   JS_FreeContext(c);

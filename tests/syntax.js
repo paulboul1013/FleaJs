@@ -157,3 +157,45 @@ same([holder.f(), holder.g, inner, holder.last.length].join(), "4,5,6,1");
 same([inner, place.set, place.own].join(), "1,2,3");
 let index = 3, instance = 4
 same(index + instance, 7);
+
+// A name belongs to its whole scope, and cannot be used before it is declared
+// there, even if one outside has the same name.
+let shade = "outer", early = [];
+function tried(f) { try { early.push(f()); } catch (e) { early.push(e.name); } }
+{
+  tried(() => shade);
+  tried(() => { shade = 1; });
+  tried(() => shade++);
+  tried(() => typeof shade);
+  tried(() => { [shade] = [1]; });
+  let shade = "inner";
+  tried(() => shade);
+}
+same(`${early} ${shade}`, "ReferenceError,ReferenceError,ReferenceError,ReferenceError,ReferenceError,inner outer");
+early = [];
+tried(() => { let shade = shade; });
+tried(() => { const [a = shade, shade] = []; });
+tried(() => { for (const shade of shade) ; });
+tried(() => { switch (1) { case 0: let shade; case 1: return shade; } });
+tried(() => ((a = shade, shade) => a)());
+tried(() => { return later(); let shade; function later() { return shade; } });
+tried(() => tardy);
+for (const turn of [1, 2]) { tried(() => shade); let shade = turn; tried(() => shade); }
+let tardy;
+same(early.join(), "ReferenceError,ReferenceError,ReferenceError,ReferenceError,ReferenceError,ReferenceError,ReferenceError,ReferenceError,1,ReferenceError,2");
+tried(() => tardy);
+same(early.pop(), undefined);
+
+// A function can be used in all of its block.
+function whose() { return "outer"; }
+early = [];
+for (const turn of [1, 2]) { early.push(whose()); function whose() { return turn; } }
+switch (2) { case 1: function whose() { return "case"; } case 2: early.push(whose()); }
+{ early.push(even(4)); function even(n) { return n ? odd(n - 1) : "even"; } function odd(n) { return n ? even(n - 1) : "odd"; } }
+same(early.join(), "1,2,case,even");
+
+// The same name in another scope is another variable.
+{ let shade = 1; { let shade = 2; { var within = shade; } } same(shade + within, 3); }
+for (let i = 0; i < 1; i++) { let i = "body"; same(i, "body"); }
+try { throw "thrown"; } catch (e) { var e; same(e, "thrown"); { let e = "block"; same(e, "block"); } }
+(function f(g) { { let g = 1; } var g; function h() {} var h; let f = "own"; same(`${f} ${g} ${typeof h}`, "own 2 function"); })(2);
