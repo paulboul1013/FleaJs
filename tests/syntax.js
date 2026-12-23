@@ -94,3 +94,58 @@ noted();
 // Strings are walked by character, not by unit.
 for (const c of "a\ud83d\ude00") note(c.length);
 same(noted(), "1,2");
+
+// Spread takes arrays, strings and arguments apart, objects field by field.
+function count(...all) { return all.length; }
+same([...[1, 2], ..."ab", 3, , ...[]].length, 6);
+same([count(...[1, 2], 3, ..."xy"), count(...[]), Math.max(0, ...[4, 9], 5), new Array(...[7, 8]).join("+")].join(), "5,0,9,7+8");
+let counter = {n: 1, add(...by) { return by.reduce((sum, x) => sum + x, this.n); }};
+same(counter.add(...[2, 3]) + counter?.["add"](...[4]), 11);
+let source = {get late() { note("read"); return 1; }, a: 2};
+let copied = {a: 0, ...source, ...null, ..."h", b: 3};
+same(Object.keys(copied).join() + String(copied.late + copied.late), "0,a,late,b2");
+same(noted(), "read");
+
+// Accessors in literals, beside fields that are only named get and set.
+let range = {low: 1, get size() { return this.low * 2; }, set size(x) { this.low = x; }, get: "g", set(x) { return x; }, get ["k" + "1"]() { return "computed"; }};
+range.size = 5;
+same([range.size, range.low, range.get, range.set(4), range.k1, Object.keys(range).length].join(), "10,5,g,4,computed,5");
+same({get x() { return 1; }, x: 2}.x, 2);
+
+// Parameters: defaults only stand in for undefined and see those before them.
+function area(w, h = w, {unit = "m", ...more} = {}, ...rest) { return [w * h, unit, Object.keys(more).join("+"), rest.length].join(":"); }
+same([area(2), area(2, 3), area(2, undefined, {unit: "k", x: 1, y: 2}, 0, 0), area.length].join(), "4:m::0,6:m::0,4:k:x+y:2,1");
+let grow = ([a, b] = [1, 2], c = () => a + b) => { var a = 10; return c() + a; };
+same(grow() + grow([3, 4]), 30);
+function later(a = who, b = () => who) { var who = "inner"; return a + b() + who; }
+same(later(), "BoBoinner");
+function again(a, keep = () => a) { var a; const before = a; a = 9; return String(before) + String(keep()); }
+same(again(5), "55");
+
+// Patterns in declarations, assignments, loops and catch.
+let [one, , three = 3, ...tail] = [1, 2, undefined, 4, 5];
+same([one, three, tail.length].join(), "1,3,2");
+let {a: renamed, ["b" + "c"]: {d: [deep] = [6]}, absent = note("used"), ...others} = {a: 1, bc: {}, e: 2, f: 3};
+same([renamed, deep, absent, Object.keys(others).join("+")].join() + noted(), "1,6,used,e+fused");
+[one, three] = [three, one];
+let place = {};
+same(([place.x, place["y"], ...place.z] = "abcd"), "abcd");
+same([one, three, place.x, place.y, place.z.join("")].join(), "3,1,a,b,cd");
+({x: place.y, ...place.rest} = {x: 1, q: 2});
+same(place.y + place.rest.q, 3);
+let readers = [];
+for (const [key, {n}] of [["p", {n: 1}], ["q", {n: 2}]]) readers.push(() => key + String(n));
+for (const {} of [1, 2]) note("turn");
+for (place.each of [7, 8]);
+same(readers.map(f => f()).join() + noted() + String(place.each), "p1,q2turn,turn8");
+try { throw {message: "m", at: [4, 2]}; } catch ({message, at: [line]}) { same(message + String(line), "m4"); }
+let {anonymous = () => 1} = {};
+same(anonymous.name, "anonymous");
+var {length: size} = "four", [first] = [size];
+same(first, 4);
+
+// What cannot be taken apart, and what is not a pattern.
+function failure(f) { try { f(); return "none"; } catch (e) { return e.name; } }
+same([failure(() => { let {} = null; }), failure(() => { let [] = {}; }), failure(() => [...5]), failure(() => { (({a}) => a)(); }), failure(() => Math.max(...null))].join(), "TypeError,TypeError,TypeError,TypeError,TypeError");
+same((who, [1, 2][1]) + ({a: (3)}).a, 5);
+same([/[)(]/.test("("), 8 / 2 / (2), (() => { if (one) /[}"]/.test("}"); return [4][0] / 2; })()].join(), "true,2,2");

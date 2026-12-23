@@ -14,6 +14,7 @@ typedef enum {
   OP_ENTER,
   OP_CLONE_SCOPE,
   OP_LEAVE,
+  OP_BODY, // start a scope for the body, apart from that of the parameters
   OP_SWAP,
   OP_LOAD,
   OP_STORE,
@@ -23,16 +24,26 @@ typedef enum {
   OP_ARRAY, // push empty object or array
   OP_GET,
   OP_SET,
-  OP_DEL,   // SET pops base,key,value pushes value
-  OP_FIELD, // base,key,value -> base. i=1 names a new function by its key
-  OP_PROTO, // base,value -> base
+  OP_DEL,      // SET pops base,key,value pushes value
+  OP_FIELD,    // base,key,value -> base. i=1 names a new function by its key
+  OP_ACCESSOR, // base,key,function -> base. i=0 get, 1 set
+  OP_COPY,     // keys...,(n others),base,value -> without value, whose fields
+               // base gets, except for the i keys
+  OP_PROTO,    // base,value -> base
+  OP_APPEND,   // array,value -> array. i=1 appends a hole instead of a value
+  OP_SPREAD,   // array,items -> array
+  OP_GATHER,   // i values -> array
+  OP_TAIL,     // items -> array of those from i on
+  OP_ARG,      // push argument i
+  OP_REST,     // push an array of the arguments from i on
+  OP_PICK,     // push the value i below the top
   OP_DUP,
   OP_DUP2,
   OP_POP,
   OP_RESULT, // RESULT pops script completion
   OP_METHOD, // base,key -> base,fn
   OP_CALL,
-  OP_NEW, // self,fn,args... (NEW only fn,args...)
+  OP_NEW, // self,fn,args... (NEW only fn,args...). i=-1 has args in an array
   // Binary operators, then unary ones, in the order of op_text.
   OP_ADD,
   OP_SUB,
@@ -75,6 +86,7 @@ typedef enum {
   OP_ENDTRY,
   OP_THROW,
   OP_RETURN,  // catch target i with error pushed
+  OP_FIELDS,  // throw if the value is undefined or null
   OP_ITEMS,   // string -> array of its characters. Arrays stay themselves
   OP_KEYS,    // object -> array of keys
   OP_PRESENT, // key,keys -> key, or skip to i if the object lost that key
@@ -102,8 +114,8 @@ struct Code {
   Ins *ins;
   int count, cap;
   Obj *name, **params; // rooted
-  int argc;
-  bool arrow, script, method;
+  int argc, arity;     // params to bind on entry, and those a caller must give
+  bool arrow, script, method, split; // has an OP_BODY
   const char *source; // text of the function, kept in the strings of its owner
   int length;
   void *strings;

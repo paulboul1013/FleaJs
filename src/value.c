@@ -228,7 +228,7 @@ static V built_in_value(Ctx *c, V v, Key key) {
   if (callable(v)) {
     Code *code = v.o->code;
     if (key.bits == c->length.bits)
-      return num(code ? code->argc : v.o->arity);
+      return num(code ? code->arity : v.o->arity);
     return !code        ? v.o->self
            : code->name ? key_string(c, name_key(code->name))
                         : str(c, "");
@@ -379,6 +379,14 @@ V items(Ctx *c, V v) {
     add_element(c, out, out.o->len, string(c, text.o->str + i, next - i));
   }
   return c->failed ? JS_EXCEPTION : out;
+}
+void add_items(Ctx *c, V array, V items, size_t start) {
+  for (size_t i = start; !c->failed && tick(c); i++) {
+    V len = get_key(c, items, c->length);
+    if (len.tag != NUM || !((double)i < len.n))
+      break;
+    add_element(c, array, array.o->len, get_key(c, items, index_key(c, i)));
+  }
 }
 V all_names(Ctx *c, V v) {
   V out = array(c);

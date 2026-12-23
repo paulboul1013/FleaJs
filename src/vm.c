@@ -41,6 +41,34 @@ static V closure(Ctx *c, Code *code, V env, V self) {
   }
   return fn;
 }
+static void define_field(Ctx *c, V v, Key key, V x) {
+  Prop *p = c->failed || !key.bits ? NULL : define_key(c, v, key);
+  if (p)
+    *p = (Prop){.key = p->key, .value = x};
+}
+static void copy_fields(Ctx *c, V to, V from, V *except, int n) {
+  if (from.tag <= NIL)
+    return;
+  size_t count;
+  Key *keys = own_keys(c, from, &count);
+  for (size_t i = 0; i < count && !c->failed; i++) {
+    bool skip = !has_own_key(c, from, keys[i]); // a getter may remove others
+    for (int j = 0; j < n; j++)
+      skip |= value_key(c, except[j]).bits == keys[i].bits;
+    if (!skip)
+      define_field(c, to, keys[i], get_key(c, from, keys[i]));
+  }
+  mem(c, keys, 0);
+}
+// Name a function by the computed key it is stored under.
+static void name_closure(Ctx *c, V fn, const char *prefix, Key key) {
+  if (!key.bits || !callable(fn) || !fn.o->code || fn.o->code->name)
+    return;
+  change_function(c, fn);
+  V name = binary(c, OP_ADD, str(c, prefix), key_string(c, key), 0);
+  if (!c->failed)
+    own_key(fn, c->name)->value = name;
+}
 V call(Ctx *c, V fn, V self, int argc, V *args) {
   if (c->failed)
     return JS_EXCEPTION;
@@ -184,6 +212,9 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     case OP_LEAVE:
       env = env.o->env;
       break;
+    case OP_BODY:
+      env = local = scope(c, env);
+      break;
     case OP_SWAP:
       a = POP();
       b = POP();
@@ -211,6 +242,12 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       a = n >= 2 ? local : env;
       if (n == 3 && own_key(a, name_key(in.literal)))
         break;
+      if (n == 3 && code->split) {
+        // A variable named like a parameter starts out with its value.
+        Prop *param = own_key(a.o->env, name_key(in.literal));
+        if (param)
+          TOP = param->value;
+      }
       Prop *p = define_key(c, a, name_key(in.literal));
       if (p) {
         if (p->constant)
@@ -257,17 +294,64 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     case OP_FIELD: {
       x = POP();
       Key key = value_key(c, POP());
-      if (n && key.bits && callable(x) && x.o->code && !x.o->code->name) {
-        change_function(c, x); // named by a computed key
-        a = key_string(c, key);
-        if (!c->failed)
-          own_key(x, c->name)->value = a;
-      }
-      Prop *p = key.bits ? define_key(c, TOP, key) : NULL;
-      if (p)
-        p->value = x;
+      if (n)
+        name_closure(c, x, "", key);
+      define_field(c, TOP, key, x);
       break;
     }
+    case OP_ACCESSOR: {
+      x = POP();
+      Key key = value_key(c, POP());
+      name_closure(c, x, n ? "set " : "get ", key);
+      Prop *p = c->failed ? NULL : define_key(c, TOP, key);
+      if (p) {
+        if (!p->accessor)
+          *p = (Prop){.key = p->key, .accessor = true};
+        *(n ? &p->set : &p->get) = x;
+      }
+      break;
+    }
+    case OP_COPY:
+      x = POP();
+      copy_fields(c, TOP, x, stack + sp - 1 - (int)in.n - n, n);
+      break;
+    case OP_APPEND:
+      if (n)
+        put_key(c, TOP, c->length, num((double)TOP.o->len + 1));
+      else {
+        x = POP();
+        add_element(c, TOP, TOP.o->len, x);
+      }
+      break;
+    case OP_SPREAD:
+      x = items(c, POP());
+      if (!c->failed)
+        add_items(c, TOP, x, 0);
+      break;
+    case OP_GATHER:
+    case OP_REST: {
+      V *from = in.op == OP_REST ? args + n : stack + sp - n;
+      int count = in.op == OP_REST ? argc - n : n;
+      a = array(c);
+      for (int i = 0; i < count && !c->failed; i++)
+        add_element(c, a, (size_t)i, from[i]);
+      if (in.op == OP_GATHER)
+        sp -= n;
+      PUSH(a);
+      break;
+    }
+    case OP_TAIL:
+      a = array(c);
+      if (!c->failed)
+        add_items(c, a, TOP, (size_t)n);
+      TOP = a;
+      break;
+    case OP_ARG:
+      PUSH(n < argc ? args[n] : JS_UNDEFINED);
+      break;
+    case OP_PICK:
+      PUSH(stack[sp - 1 - n]);
+      break;
     case OP_PROTO:
       x = POP();
       if (x.tag == OBJ || x.tag == NIL)
@@ -288,7 +372,8 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       break;
     case OP_CALL:
     case OP_NEW: {
-      sp -= n;
+      V list = n < 0 ? POP() : JS_UNDEFINED;
+      sp -= n < 0 ? 0 : n;
       V *argv = stack + sp;
       b = POP();
       if (in.op == OP_NEW) {
@@ -302,7 +387,7 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
         a = object(c, p.tag == OBJ ? p : c->object_proto);
       } else
         a = POP();
-      x = call(c, b, a, n, argv);
+      x = n < 0 ? apply(c, b, a, list) : call(c, b, a, n, argv);
       PUSH(in.op == OP_NEW && x.tag != OBJ ? a : x);
       break;
     }
@@ -403,6 +488,11 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     case OP_RETURN:
       result = POP();
       goto done;
+    case OP_FIELDS:
+      if (TOP.tag <= NIL)
+        JS_ThrowTypeError(c, "cannot take fields from %s",
+                          TOP.tag == NIL ? "null" : "undefined");
+      break;
     case OP_ITEMS:
       TOP = items(c, TOP);
       break;

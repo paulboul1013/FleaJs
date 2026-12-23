@@ -133,13 +133,15 @@ bool has_key(Ctx *, V, Key);
 Key *own_keys(Ctx *, V, size_t *count); // enumerable; free with mem
 V own_names(Ctx *, V);                  // the same, as an array of strings
 double array_length(Ctx *, V);          // or -1 after throwing
-V items(Ctx *, V);     // what for-of walks: v or an array made from it
+V items(Ctx *, V); // what for-of walks: v or an array made from it
+void add_items(Ctx *, V array, V items, size_t start);
 V all_names(Ctx *, V); // with the inherited ones, remembering the object
 int refuse(Ctx *, const char *fmt, Key); // 0, or -1 after throwing if strict
 static inline bool callable(V v) {
   return v.tag == OBJ && (v.o->native || v.o->code);
 }
 V call(Ctx *, V fn, V self, int argc, V *args);
+V apply(Ctx *, V fn, V self, V args); // an array or like one
 V native(Ctx *, Native, const char *name, int arity);
 void change_function(Ctx *, V); // before its name or length may change
 V make_error(Ctx *, const char *kind, V message);
