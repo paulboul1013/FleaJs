@@ -648,13 +648,13 @@ static bool setup(Regex *r, Ctx *c, V re, V s) {
   r->len = s.o->len;
   return true;
 }
-V regex_split(Ctx *c, V text, V regex) {
+V regex_split(Ctx *c, V text, V regex, uint32_t limit) {
   Regex r;
   if (!setup(&r, c, regex, text))
     return JS_EXCEPTION;
   V list = array(c);
   size_t prev = 0, from = 0;
-  while (from < r.len && find_match(&r, from)) {
+  while (limit && from < r.len && find_match(&r, from)) {
     if (r.cap[0] == r.len)
       break;
     if (r.cap[1] == prev) {
@@ -664,10 +664,14 @@ V regex_split(Ctx *c, V text, V regex) {
     push(c, list, string(c, r.text + prev, r.cap[0] - prev));
     captures(&r, list, 1);
     prev = from = r.cap[1];
+    if (list.tag == OBJ && list.o->len >= limit)
+      break;
   }
   if (!c->failed && (r.len || !find_match(&r, 0)))
     push(c, list, string(c, r.text + prev, r.len - prev));
   mem(c, r.code, 0);
+  if (list.tag == OBJ && list.o->len > limit)
+    put_key(c, list, c->length, num(limit));
   return c->failed ? JS_EXCEPTION : list;
 }
 static V run_regex(Ctx *c, V re, int n, V *a, bool test) {

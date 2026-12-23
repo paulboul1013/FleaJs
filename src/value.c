@@ -1,7 +1,5 @@
 #include "internal.h"
-#include <ctype.h>
 #include <math.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 static V allocate(Ctx *c, V proto, size_t extra) {
@@ -83,12 +81,6 @@ int string_compare(V a, V b) {
   }
 }
 
-static void surrogate(char *p, int unit) {
-  p[0] = (char)0xed;
-  p[1] = (char)(0x80 | ((unit >> 6) & 63));
-  p[2] = (char)(0x80 | (unit & 63));
-}
-
 V take_units(Ctx *c, Units *u, size_t count) {
   if (!count)
     return str(c, "");
@@ -106,10 +98,10 @@ V take_units(Ctx *c, Units *u, size_t count) {
   if (result.tag == STR) {
     char *p = result.o->str;
     if (prefix)
-      surrogate(p, start.low);
+      append_char(p, 0, start.low);
     memcpy(p + prefix, start.p, len);
     if (u->low)
-      surrogate(p + prefix + len, last);
+      append_char(p + prefix + len, 0, last);
   }
   return result;
 }
@@ -405,23 +397,8 @@ V tostring(Ctx *c, V v) {
   switch (v.tag) {
   case STR:
     return v;
-  case NUM: {
-    if (isnan(v.n))
-      return str(c, "NaN");
-    if (isinf(v.n))
-      return str(c, v.n < 0 ? "-Infinity" : "Infinity");
-    if (v.n == 0)
-      return str(c, "0");
-    char buf[64];
-    if (fabs(v.n) < 1e21 && trunc(v.n) == v.n)
-      snprintf(buf, sizeof buf, "%.0f", v.n);
-    else {
-      snprintf(buf, sizeof buf, "%.15g", v.n);
-      if (strtod(buf, NULL) != v.n)
-        snprintf(buf, sizeof buf, "%.17g", v.n);
-    }
-    return str(c, buf);
-  }
+  case NUM:
+    return number_string(c, v.n, 10);
   case BOOL:
     return str(c, v.n ? "true" : "false");
   case NIL:
@@ -460,20 +437,7 @@ double tonumber(Ctx *c, V v) {
     return v.n;
   if (v.tag == NIL)
     return 0;
-
-  if (v.tag != STR)
-    return NAN;
-  if (memchr(v.o->str, 0, v.o->len))
-    return NAN;
-  char *s = v.o->str, *end;
-  while (isspace((unsigned char)*s))
-    s++;
-  if (!*s)
-    return 0;
-  double n = strtod(s, &end);
-  while (isspace((unsigned char)*end))
-    end++;
-  return *end ? NAN : n;
+  return v.tag == STR ? string_number(v) : NAN;
 }
 int JS_ToBool(Ctx *c, V v) {
   (void)c;

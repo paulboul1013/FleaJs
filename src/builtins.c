@@ -1,6 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
 #include "internal.h"
-#include <ctype.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -231,7 +230,7 @@ static void append(Ctx *c, Buffer *b, V s) {
     JS_ThrowOutOfMemory(c);
     return;
   }
-  size_t size = b->len + s.o->len;
+  size_t size = b->len + s.o->len + 1;
   if (size > b->cap) {
     char *p = mem(c, b->data, size * 2);
     if (!p)
@@ -239,9 +238,7 @@ static void append(Ctx *c, Buffer *b, V s) {
     b->data = p;
     b->cap = size * 2;
   }
-  if (s.o->len)
-    memcpy(b->data + b->len, s.o->str, s.o->len);
-  b->len = size;
+  b->len = append_text(b->data, b->len, s.o->str, s.o->len);
 }
 static V finish(Ctx *c, Buffer *b) {
   V result =
@@ -283,6 +280,15 @@ FN(value_of) {
   return self.tag == OBJ ? self.o->self : self;
 }
 FN(primitive_string) { return tostring(c, value_of(c, self, n, a)); }
+FN(num_string) {
+  V x = value_of(c, self, n, a);
+  if (x.tag != NUM)
+    return JS_ThrowTypeError(c, "expected number");
+  double radix = ARG(0).tag == UNDEF ? 10 : trunc(tonumber(c, a[0]));
+  if (!c->failed && !(radix >= 2 && radix <= 36))
+    return fail(c, "RangeError", "radix must be between 2 and 36");
+  return c->failed ? JS_EXCEPTION : number_string(c, x.n, (int)radix);
+}
 
 FN(str_slice) {
   V s = tostring(c, self);
@@ -334,23 +340,26 @@ FN(includes) {
 }
 FN(split) {
   V s = tostring(c, self), sep = ARG(0);
-  if (s.tag != STR)
+  uint32_t limit =
+      ARG(1).tag == UNDEF ? UINT32_MAX : (uint32_t)integer(tonumber(c, a[1]));
+  if (s.tag != STR || c->failed)
     return JS_EXCEPTION;
   if (sep.tag == OBJ && own(c, sep, "source") && own(c, sep, "exec"))
-    return regex_split(c, s, sep);
+    return regex_split(c, s, sep, limit);
   V out = array(c);
+  if (sep.tag != UNDEF)
+    sep = tostring(c, sep);
+  if (c->failed || !limit)
+    return c->failed ? JS_EXCEPTION : out;
   if (sep.tag == UNDEF) {
     put(c, out, "0", s);
     return out;
   }
-  sep = tostring(c, sep);
-  if (sep.tag != STR)
-    return JS_EXCEPTION;
   size_t start = 0, len = s.o->len, width = sep.o->len;
-  int count = 0;
+  uint32_t count = 0;
   if (!width) {
     Units u = units(s);
-    while ((u.p < u.end || u.low) && !c->failed && tick(c))
+    while ((u.p < u.end || u.low) && count < limit && !c->failed && tick(c))
       put_key(c, out, index_key(c, count++), take_units(c, &u, 1));
     return out;
   }
@@ -358,6 +367,8 @@ FN(split) {
     if (width <= len - i && !memcmp(s.o->str + i, sep.o->str, width)) {
       put_key(c, out, index_key(c, count++),
               string(c, s.o->str + start, i - start));
+      if (count == limit)
+        return out;
       i += width;
       start = i;
     } else
@@ -367,36 +378,24 @@ FN(split) {
           string(c, s.o->str + start, len - start));
   return out;
 }
-static V change_case(Ctx *c, V self, int (*convert)(int)) {
-  V s = tostring(c, self);
-  if (s.tag != STR)
-    return JS_EXCEPTION;
-  V result = string(c, s.o->str, s.o->len);
-  if (result.tag != STR)
-    return JS_EXCEPTION;
-  for (size_t i = 0; i < s.o->len; i++)
-    result.o->str[i] = (char)convert((unsigned char)s.o->str[i]);
-  return result;
-}
 FN(upper) {
   UNUSED();
-  return change_case(c, self, toupper);
+  V s = tostring(c, self);
+  return s.tag == STR ? change_case(c, s, true) : JS_EXCEPTION;
 }
 FN(lower) {
   UNUSED();
-  return change_case(c, self, tolower);
+  V s = tostring(c, self);
+  return s.tag == STR ? change_case(c, s, false) : JS_EXCEPTION;
 }
 FN(trim) {
   UNUSED();
   V s = tostring(c, self);
   if (s.tag != STR)
     return JS_EXCEPTION;
-  size_t start = 0, end = s.o->len;
-  while (start < end && isspace((unsigned char)s.o->str[start]))
-    start++;
-  while (end > start && isspace((unsigned char)s.o->str[end - 1]))
-    end--;
-  return string(c, s.o->str + start, end - start);
+  const char *start = skip_space(s.o->str);
+  return string(c, start,
+                (size_t)(trim_space(start, s.o->str + s.o->len) - start));
 }
 static V make_error(Ctx *c, const char *name, V message) {
   V result = object(c, get(c, get(c, c->global, name), "prototype"));
@@ -456,11 +455,13 @@ UNARY(root_fn, sqrt)
 FN(round_fn) {
   UNUSED();
   double x = tonumber(c, ARG(0));
-  return num(x < 0 && x >= -0.5 ? -0. : floor(x + 0.5));
+  double whole = floor(x);
+  return num(copysign(x - whole >= 0.5 ? whole + 1 : whole, x));
 }
-FN(power) {
+FN(power_fn) {
   UNUSED();
-  return num(pow(tonumber(c, ARG(0)), tonumber(c, ARG(1))));
+  double x = tonumber(c, ARG(0));
+  return num(power(x, tonumber(c, ARG(1))));
 }
 FN(minimum) {
   UNUSED();
@@ -469,7 +470,8 @@ FN(minimum) {
     double y = tonumber(c, a[i]);
     if (isnan(y))
       return num(y);
-    x = fmin(x, y);
+    if (y < x || (y == x && signbit(y)))
+      x = y;
   }
   return num(x);
 }
@@ -480,7 +482,8 @@ FN(maximum) {
     double y = tonumber(c, a[i]);
     if (isnan(y))
       return num(y);
-    x = fmax(x, y);
+    if (y > x || (y == x && !signbit(y)))
+      x = y;
   }
   return num(x);
 }
@@ -497,35 +500,9 @@ FN(parse_integer) {
   V s = tostring(c, ARG(0));
   if (s.tag != STR)
     return JS_EXCEPTION;
-  double r = tonumber(c, ARG(1));
-  if (!isfinite(r))
-    r = 0;
-  if (r != 0 && (r < 2 || r > 36))
-    return num(NAN);
-  const char *p = s.o->str;
-  while (isspace((unsigned char)*p))
-    p++;
-  int sign = *p == '-' ? -1 : 1;
-  if (*p == '-' || *p == '+')
-    p++;
-  if ((r == 0 || r == 16) && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
-    p += 2;
-    r = 16;
-  }
-  if (!r)
-    r = 10;
-  const char *start = p;
-  double x = 0;
-  while (isalnum((unsigned char)*p)) {
-    int digit = isdigit((unsigned char)*p)
-                    ? *p - '0'
-                    : tolower((unsigned char)*p) - 'a' + 10;
-    if (digit >= (int)r)
-      break;
-    x = x * (int)r + digit;
-    p++;
-  }
-  return num(start == p ? NAN : sign * x);
+  int radix = integer(tonumber(c, ARG(1)));
+  bool valid = !radix || (radix >= 2 && radix <= 36);
+  return num(valid ? integer_prefix(c, s, radix) : NAN);
 }
 #define METHOD(obj, key, fn) install(c, obj, key, native(c, fn, key))
 static V error_class(Ctx *c, const char *name, Native fn, V parent) {
@@ -573,7 +550,7 @@ void builtins(Ctx *c) {
   V number = constructor(c, "Number", num_new, c->number_proto);
   V primitives[] = {s, c->bool_proto, c->number_proto};
   for (int i = 0; i < 3; i++) {
-    METHOD(primitives[i], "toString", primitive_string);
+    METHOD(primitives[i], "toString", i == 2 ? num_string : primitive_string);
     METHOD(primitives[i], "valueOf", value_of);
   }
   METHOD(number, "isNaN", number_nan);
@@ -604,7 +581,7 @@ void builtins(Ctx *c) {
   METHOD(math, "max", maximum);
   METHOD(math, "abs", absolute);
   METHOD(math, "sqrt", root_fn);
-  METHOD(math, "pow", power);
+  METHOD(math, "pow", power_fn);
   install(c, math, "PI", num(acos(-1)));
   V performance = object(c, o);
   install(c, g, "performance", performance);

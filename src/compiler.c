@@ -1,6 +1,7 @@
 #include "code.h"
 #include <ctype.h>
 #include <limits.h>
+#include <math.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -118,14 +119,12 @@ static void advance(Parser *p) {
   t->previous_line = t->line;
   t->newline = false;
   for (;;) {
-    while (isspace((unsigned char)*s)) {
+    for (int n; (n = space(s)); s += n)
       if (*s == '\n' || *s == '\r') {
         t->newline = true;
         if (*s == '\n' || s[1] != '\n')
           t->line++;
       }
-      s++;
-    }
     if (!strncmp(s, "//", 2)) {
       s += strcspn(s, "\r\n");
       continue;
@@ -152,12 +151,13 @@ static void advance(Parser *p) {
     do
       s++;
     while (isalnum((unsigned char)*s) || *s == '_' || *s == '$' ||
-           (unsigned char)*s >= 128);
+           ((unsigned char)*s >= 128 && !space(s)));
   } else if (isdigit((unsigned char)*s) ||
              (*s == '.' && isdigit((unsigned char)s[1]))) {
-    char *end;
-    strtod(s, &end);
-    s = end;
+    if (*s == '0' && isdigit((unsigned char)s[1]))
+      error(p, "number starts with zero");
+    if (isnan(scan_number(&s)))
+      error(p, "invalid number");
     t->kind = NUMBER;
   } else if (*s == '\'' || *s == '"') {
     t->kind = STRING;
@@ -201,11 +201,6 @@ static bool eat(Parser *p, const char *s) {
 static void expect(Parser *p, const char *s) {
   if (!eat(p, s))
     error(p, s);
-}
-static char *take(Parser *p) {
-  char *s = copy(p, p->t.start, p->t.next - p->t.start);
-  advance(p);
-  return s;
 }
 // Unary and binary operators share spellings, so the caller picks a range.
 static Op operator(Parser *p, size_t len, Op first, Op final) {
@@ -294,22 +289,14 @@ static char *literal(Parser *p, int *len) {
       continue;
     }
     ch = *s++;
+    if (isdigit((unsigned char)ch) && (ch != '0' || digit(*s) < 10))
+      error(p, "octal escape");
     const char *esc = "bfnrtv0", *at = strchr(esc, ch);
     if (at)
       *d++ = "\b\f\n\r\t\v\0"[at - esc];
     else if (ch == 'x' || ch == 'u') {
       unsigned v = hex(p, &s, ch == 'x' ? 2 : 4);
-      if (v < 128)
-        *d++ = v;
-      else {
-        if (v < 2048)
-          *d++ = 192 | (v >> 6);
-        else {
-          *d++ = 224 | (v >> 12);
-          *d++ = 128 | ((v >> 6) & 63);
-        }
-        *d++ = 128 | (v & 63);
-      }
+      d = out + append_char(out, (size_t)(d - out), (int)v);
     } else if (ch != '\n')
       *d++ = ch;
   }
@@ -570,8 +557,12 @@ static void collection(Parser *p, bool arr) {
         char *s = literal(p, &len);
         emit(p, OP_STR, len, s);
       } else if (p->t.kind == NUMBER) {
-        char *digits = take(p);
-        emit(p, OP_STR, strlen(digits), digits);
+        const char *digits = p->t.start;
+        V text = number_string(p->c, scan_number(&digits), 10);
+        if (text.tag != STR)
+          longjmp(p->fail, 1);
+        emit(p, OP_STR, (int)text.o->len, copy(p, text.o->str, text.o->len));
+        advance(p);
       } else {
         k = id(p);
         emit_key(p, k);
@@ -677,7 +668,8 @@ static Op primary(Parser *p) {
   else if (p->t.kind == NUMBER) {
     op(p, OP_NUM);
     value = TY_NUMBER;
-    last(p)->n = strtod(p->t.start, NULL);
+    const char *digits = p->t.start;
+    last(p)->n = scan_number(&digits);
     advance(p);
   } else if (p->t.kind == STRING) {
     value = TY_STRING;

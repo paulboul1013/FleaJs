@@ -64,6 +64,22 @@ int next_unit(Units *);
 size_t unit_length(V);
 V take_units(Ctx *, Units *, size_t);
 int string_compare(V, V);
+// Give the new length. Out needs room for all of the text, or four bytes.
+size_t append_text(char *out, size_t len, const char *, size_t);
+size_t append_char(char *out, size_t len, int code_point);
+bool blank(int unit);
+int space(const char *); // bytes of white space or line break at the start
+const char *skip_space(const char *);
+const char *trim_space(const char *start, const char *end);
+V change_case(Ctx *, V text, bool up);
+int fold(int unit); // equal for units that differ only in case
+int digit(int);     // 36 if not one
+double scan_number(const char **);
+double string_number(V);
+double integer_prefix(Ctx *, V text, int radix); // 0 to detect the radix
+V number_string(Ctx *, double, int radix);
+double power(double, double);
+int32_t integer(double); // as the bitwise operators see it
 V array(Ctx *);
 Obj *intern(Ctx *, const char *, size_t); // text must not spell an index
 void keep_names(Ctx *, Obj *live, size_t count);
@@ -110,7 +126,7 @@ void collect(Ctx *, Obj *, V *, int);
 void builtins(Ctx *);
 void codecs(Ctx *);
 V regex_new(Ctx *, const char *pattern, const char *flags);
-V regex_split(Ctx *, V text, V regex);
+V regex_split(Ctx *, V text, V regex, uint32_t limit);
 Code *compile(Ctx *, const char *, size_t, const char *);
 void free_code(Ctx *, Code *);
 #endif

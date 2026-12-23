@@ -9,12 +9,16 @@ static const char *type(V v) {
                                 "string",    "object", "exception"};
   return types[v.tag];
 }
-static int32_t integer(double x) {
+int32_t integer(double x) {
   if (x >= INT32_MIN && x <= INT32_MAX)
     return (int32_t)x;
   if (!isfinite(x))
     return 0;
   return (int32_t)(uint32_t)(int64_t)fmod(trunc(x), 4294967296.);
+}
+// C disagrees on what 1 to an infinite or unknown power is.
+double power(double x, double y) {
+  return isnan(y) || (isinf(y) && fabs(x) == 1) ? NAN : pow(x, y);
 }
 const char *const op_text[] = {
     "+",          "-",   "*", "/", "%",  "**", "&",      "|",   "^",   "<<",
@@ -74,7 +78,8 @@ static V concat(Ctx *c, V a, V b) {
   V v = string(c, NULL, a.o->len + b.o->len);
   if (v.tag == STR) {
     memcpy(v.o->str, a.o->str, a.o->len);
-    memcpy(v.o->str + a.o->len, b.o->str, b.o->len);
+    v.o->len = append_text(v.o->str, a.o->len, b.o->str, b.o->len);
+    v.o->str[v.o->len] = 0;
   }
   return v;
 }
@@ -128,7 +133,7 @@ V binary(Ctx *c, Op op, V a, V b, int line) {
   case OP_MOD:
     return num(fmod(x, y));
   case OP_POW:
-    return num(pow(x, y));
+    return num(power(x, y));
   case OP_LT:
     return boolean(x < y);
   case OP_GT:
