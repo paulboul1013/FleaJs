@@ -62,19 +62,27 @@ typedef enum {
   OP_NOT,
   OP_TYPEOF,
   OP_VOID,
+  OP_TEXT, // value -> string
   OP_JUMP,
   OP_JF,
   OP_JT, // absolute i, conditional pops
+  // These jump and keep the value, or drop it and go on: unless it is
+  // undefined, and unless it is undefined or null.
+  OP_DEFAULT,
+  OP_NULLISH,
+  OP_CHAIN, // jump if undefined or null, leaving undefined. n=CHAIN_ flags
   OP_TRY,
   OP_ENDTRY,
   OP_THROW,
-  OP_RETURN, // catch target i with error pushed
-  OP_REQUIRE_ARRAY,
+  OP_RETURN,  // catch target i with error pushed
+  OP_ITEMS,   // string -> array of its characters. Arrays stay themselves
   OP_KEYS,    // object -> array of keys
   OP_PRESENT, // key,keys -> key, or skip to i if the object lost that key
   OP_UPDATE   // i=+1,-1 prefix or +2,-2 postfix; without a name pop
               // base,key
 } Op;
+// The value is a function above its receiver, or both must be left undefined.
+enum { CHAIN_CALL = 1, CHAIN_METHOD = 2 };
 typedef struct {
   Op op;
   int line;

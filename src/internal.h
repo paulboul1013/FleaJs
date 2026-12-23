@@ -133,6 +133,7 @@ bool has_key(Ctx *, V, Key);
 Key *own_keys(Ctx *, V, size_t *count); // enumerable; free with mem
 V own_names(Ctx *, V);                  // the same, as an array of strings
 double array_length(Ctx *, V);          // or -1 after throwing
+V items(Ctx *, V);     // what for-of walks: v or an array made from it
 V all_names(Ctx *, V); // with the inherited ones, remembering the object
 int refuse(Ctx *, const char *fmt, Key); // 0, or -1 after throwing if strict
 static inline bool callable(V v) {

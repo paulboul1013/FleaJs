@@ -364,6 +364,22 @@ V own_names(Ctx *c, V v) {
     add_names(c, out, v, v);
   return out;
 }
+V items(Ctx *c, V v) {
+  V text = unbox(v);
+  if (v.tag == OBJ && (v.o->array || v.o->kind == ARGUMENTS_OBJECT))
+    return v;
+  if (text.tag != STR)
+    return JS_ThrowTypeError(c, "value is not iterable");
+  V out = array(c);
+  for (size_t i = 0, next; i < text.o->len && !c->failed; i = next) {
+    next = i + 1; // past the bytes that continue a character
+    while (next < text.o->len &&
+           ((unsigned char)text.o->str[next] & 0xc0) == 0x80)
+      next++;
+    add_element(c, out, out.o->len, string(c, text.o->str + i, next - i));
+  }
+  return c->failed ? JS_EXCEPTION : out;
+}
 V all_names(Ctx *c, V v) {
   V out = array(c);
   for (V o = v; o.tag > NIL && !c->failed; o = prototype(c, o))

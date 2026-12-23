@@ -11,10 +11,24 @@ typedef struct Text {
   struct Text *next;
   char data[];
 } Text;
+enum { NESTING = 192 };
+// A statement that break or continue can name, or leave without a name.
 typedef struct Loop {
   struct Loop *outer;
-  int breaks, continues, scope, tries;
+  enum { LOOP, SWITCH, LABEL } kind;
+  Obj *label;   // of a LABEL
+  bool repeats; // the statement with that label is a loop
+  int depth, breaks, continues, scope, tries;
 } Loop;
+// Ways to leave a try statement. A break takes LEAVE_LOOP plus twice the depth
+// of what it leaves, a continue one more.
+enum { LEAVE_NORMALLY, LEAVE_THROWING, LEAVE_RETURNING, LEAVE_LOOP };
+typedef struct Finally {
+  struct Finally *outer;
+  Loop *loop;
+  int entries, scope, tries;
+  bool ways[LEAVE_LOOP + 2 * NESTING + 2];
+} Finally;
 typedef enum { END, ID, NUMBER, STRING, PUNCT } Kind;
 typedef struct {
   const char *start, *next, *previous; // end of the token before
@@ -52,9 +66,12 @@ typedef struct {
   Code *root, *code;
   const char *file;
   Token t;
-  jmp_buf fail;
+  jmp_buf *fail;
+  bool guessing; // errors only mean that the guess was wrong
   int depth, scope, tries, hoist, functions;
+  bool discard; // statement values, as in a finally block
   Loop *loop;
+  Finally *finally;
   Symbol *symbols, *allocated;
   Type value;
   Signature callee, current;
@@ -89,13 +106,14 @@ void free_code(Ctx *c, Code *f) {
   mem(c, f, 0);
 }
 static _Noreturn void error(Parser *p, const char *msg) {
-  fail(p->c, "SyntaxError", "%s:%d: %s", p->file, p->t.line, msg);
-  longjmp(p->fail, 1);
+  if (!p->guessing)
+    fail(p->c, "SyntaxError", "%s:%d: %s", p->file, p->t.line, msg);
+  longjmp(*p->fail, 1);
 }
 static void *resize(Parser *p, void *old, size_t n) {
   void *q = mem(p->c, old, n);
   if (!q)
-    longjmp(p->fail, 1);
+    longjmp(*p->fail, 1);
   return q;
 }
 // The script owns text shared with nested functions, including on parse
@@ -110,8 +128,45 @@ static char *copy(Parser *p, const char *s, size_t n) {
   return t->data;
 }
 static void enter(Parser *p) {
-  if (++p->depth > 192)
+  if (++p->depth > NESTING)
     error(p, "nesting limit");
+}
+// Read a number and move past it. Its digits may be grouped, as in 1_000.
+static double number(Parser *p, const char **s) {
+  const char *start = *s;
+  if (*start == '0' && (isdigit((unsigned char)start[1]) || start[1] == '_'))
+    error(p, "number starts with zero");
+  double x = scan_number(s);
+  if (**s == '_') {
+    // Scan it again without the separators, then find where that ended.
+    bool prefixed = *start == '0' && isalpha((unsigned char)start[1]);
+    bool hex = prefixed && (start[1] == 'x' || start[1] == 'X');
+    size_t n = 0, len = 0;
+    while (isalnum((unsigned char)start[n]) || strchr("_.", start[n]) ||
+           (!prefixed && strchr("+-", start[n]) && (start[n - 1] | 32) == 'e'))
+      if (!start[n++])
+        break;
+    char *text = resize(p, NULL, n + 1);
+    for (size_t i = 0; i < n; i++)
+      if (start[i] != '_')
+        text[len++] = start[i];
+    text[len] = 0;
+    const char *end = text;
+    x = scan_number(&end);
+    len = (size_t)(end - text);
+    mem(p->c, text, 0);
+    for (*s = start; len; ++*s)
+      if (**s != '_')
+        len--;
+      else if (digit((*s)[-1]) >= (hex ? 16 : 10) ||
+               digit((*s)[1]) >= (hex ? 16 : 10))
+        break;
+    if (**s == '_')
+      error(p, "misplaced separator");
+  }
+  if (isnan(x))
+    error(p, "invalid number");
+  return x;
 }
 static void advance(Parser *p) {
   Token *t = &p->t;
@@ -157,10 +212,7 @@ static void advance(Parser *p) {
            ((unsigned char)*s >= 128 && !space(s)));
   } else if (isdigit((unsigned char)*s) ||
              (*s == '.' && isdigit((unsigned char)s[1]))) {
-    if (*s == '0' && isdigit((unsigned char)s[1]))
-      error(p, "number starts with zero");
-    if (isnan(scan_number(&s)))
-      error(p, "invalid number");
+    number(p, &s);
     t->kind = NUMBER;
   } else if (*s == '\'' || *s == '"') {
     t->kind = STRING;
@@ -170,8 +222,8 @@ static void advance(Parser *p) {
         error(p, "newline in string");
       if (*s == '\\' && s[1]) {
         s++;
-        if (*s == '\n')
-          t->line++;
+        s += *s == '\r' && s[1] == '\n';
+        t->line += *s == '\n' || *s == '\r';
       }
       s++;
     }
@@ -180,14 +232,17 @@ static void advance(Parser *p) {
     s++;
   } else {
     static const char *ops[] = {
-        ">>>=", "===", "!==", ">>>", "<<=", ">>=", "**=", "==", "!=", "=>",
-        ">=",   "<=",  "++",  "--",  "+=",  "-=",  "*=",  "/=", "%=", "^=",
-        "|=",   "&=",  "&&",  "||",  "**",  "<<",  ">>",  NULL};
+        "...", ">>>=", "===", "!==", ">>>", "<<=", ">>=", "**=", "&&=",
+        "||=", "?\?=", "==",  "!=",  "=>",  ">=",  "<=",  "++",  "--",
+        "+=",  "-=",   "*=",  "/=",  "%=",  "^=",  "|=",  "&=",  "&&",
+        "||",  "??",   "?.",  "**",  "<<",  ">>",  NULL};
     t->kind = PUNCT;
     int i = 0;
     while (ops[i] && (*s != *ops[i] || strncmp(s, ops[i], strlen(ops[i]))))
       i++;
-    s += ops[i] ? strlen(ops[i]) : 1;
+    // In a?.5:1 the point belongs to the number.
+    bool split = *s == '?' && s[1] == '.' && isdigit((unsigned char)s[2]);
+    s += ops[i] && !split ? strlen(ops[i]) : 1;
   }
   t->next = s;
 }
@@ -217,7 +272,7 @@ static Op operator(Parser *p, size_t len, Op first, Op final) {
 static Obj *share(Parser *p, const char *s, size_t n) {
   Obj *shared = intern(p->c, s, n);
   if (!shared)
-    longjmp(p->fail, 1);
+    longjmp(*p->fail, 1);
   return shared;
 }
 static Obj *id(Parser *p) {
@@ -246,7 +301,7 @@ static void check_type(Parser *p, Type expected, Type actual) {
   if (expected && actual && expected != actual) {
     fail(p->c, "TypeError", "%s:%d: expected %s, got %s", p->file,
          p->t.previous_line, type_names[expected], type_names[actual]);
-    longjmp(p->fail, 1);
+    longjmp(*p->fail, 1);
   }
 }
 static Symbol *lookup_symbol(Parser *p, Obj *name) {
@@ -282,32 +337,6 @@ static unsigned hex(Parser *p, const char **ptr, int n) {
   }
   return v;
 }
-static char *literal(Parser *p, int *len) {
-  const char *s = p->t.start + 1, *end = p->t.next - 1;
-  char *out = copy(p, NULL, end - s), *d = out;
-  while (s < end) {
-    char ch = *s++;
-    if (ch != '\\') {
-      *d++ = ch;
-      continue;
-    }
-    ch = *s++;
-    if (isdigit((unsigned char)ch) && (ch != '0' || digit(*s) < 10))
-      error(p, "octal escape");
-    const char *esc = "bfnrtv0", *at = strchr(esc, ch);
-    if (at)
-      *d++ = "\b\f\n\r\t\v\0"[at - esc];
-    else if (ch == 'x' || ch == 'u') {
-      unsigned v = hex(p, &s, ch == 'x' ? 2 : 4);
-      d = out + append_char(out, (size_t)(d - out), (int)v);
-    } else if (ch != '\n')
-      *d++ = ch;
-  }
-  *d = 0;
-  *len = d - out;
-  advance(p);
-  return out;
-}
 static int emit(Parser *p, Op op, int i, char *s) {
   Code *f = p->code;
   if (f->count == f->cap) {
@@ -321,6 +350,67 @@ static int emit(Parser *p, Op op, int i, char *s) {
 }
 static int op(Parser *p, Op o) { return emit(p, o, 0, NULL); }
 static Ins *last(Parser *p) { return &p->code->ins[p->code->count - 1]; }
+static bool skip_group(Parser *);
+static void emit_text(Parser *p, const char *s, const char *end) {
+  char *out = copy(p, NULL, end - s), *d = out;
+  while (s < end) {
+    char ch = *s++;
+    if (ch == '\r') { // a raw line break, which only templates have
+      s += *s == '\n';
+      ch = '\n';
+    }
+    if (ch != '\\') {
+      *d++ = ch;
+      continue;
+    }
+    ch = *s++;
+    if (isdigit((unsigned char)ch) && (ch != '0' || digit(*s) < 10))
+      error(p, "octal escape");
+    const char *esc = "bfnrtv0", *at = strchr(esc, ch);
+    if (at)
+      *d++ = "\b\f\n\r\t\v\0"[at - esc];
+    else if (ch == 'x' || ch == 'u') {
+      unsigned v = 0;
+      if (ch == 'u' && *s == '{') {
+        s++;
+        do
+          v = v * 16 + hex(p, &s, 1);
+        while (*s != '}' && v <= 0x10ffff);
+        if (*s++ != '}' || v > 0x10ffff)
+          error(p, "invalid escape");
+      } else
+        v = hex(p, &s, ch == 'x' ? 2 : 4);
+      d = out + append_char(out, (size_t)(d - out), (int)v);
+    } else if (ch == '\r')
+      s += *s == '\n';
+    else if (!strncmp(s - 1, "\u2028", 3) || !strncmp(s - 1, "\u2029", 3))
+      s += 2;
+    else if (ch != '\n')
+      *d++ = ch;
+  }
+  *d = 0;
+  emit(p, OP_STR, (int)(d - out), out);
+}
+static void literal(Parser *p) {
+  emit_text(p, p->t.start + 1, p->t.next - 1);
+  advance(p);
+}
+// Find the end of the template text after the current token, a quote or a
+// brace. The token there is the other quote, or the start of an expression.
+static const char *template_text(Parser *p) {
+  Token *t = &p->t;
+  const char *s = t->next;
+  while (*s && *s != '`' && (*s != '$' || s[1] != '{')) {
+    s += *s == '\\' && s[1];
+    t->line += *s == '\n' || (*s == '\r' && s[1] != '\n');
+    s++;
+  }
+  if (!*s)
+    error(p, "unterminated template");
+  t->start = s;
+  t->next = s + 1 + (*s == '$');
+  return s;
+}
 static void emit_name(Parser *p, Op o, int i, Obj *name) {
   if (o == OP_LOAD && !strcmp(name->str, "arguments"))
     p->code->needs_arguments = true;
@@ -335,13 +425,22 @@ static void constant_key(Parser *p) {
     return;
   Key key = make_key(p->c, i->s);
   if (!key.bits)
-    longjmp(p->fail, 1);
+    longjmp(*p->fail, 1);
   if (!is_index(key))
     i->literal = hold(key_name(key));
 }
 static void patch(Parser *p, int idx) { p->code->ins[idx].i = p->code->count; }
-static void regex(Parser *p) {
-  const char *start = p->t.start + 1, *s = start;
+static void link_jumps(Parser *p, int j, int dest) {
+  while (j >= 0) {
+    Ins *i = p->code->ins + j;
+    j = i->i;
+    i->i = dest;
+  }
+}
+// Extend the slash that is the current token to a whole regular expression,
+// and give its second slash.
+static const char *regex_end(Parser *p) {
+  const char *s = p->t.start + 1;
   bool cls = false;
   while (*s && (*s != '/' || cls)) {
     if (*s == '\n' || *s == '\r')
@@ -359,14 +458,108 @@ static void regex(Parser *p) {
   const char *end = s++;
   while (isalpha((unsigned char)*s))
     s++;
-  char *r = copy(p, start, s - start);
+  p->t.next = s;
+  return end;
+}
+static void regex(Parser *p) {
+  const char *start = p->t.start + 1, *end = regex_end(p);
+  char *r = copy(p, start, p->t.next - start);
   r[end - start] = 0;
   emit(p, OP_REGEX, 0, r);
-  p->t.next = s;
   advance(p);
+}
+// Move from an opening bracket to the closing one without compiling anything.
+// Report whether a ... stands directly between them.
+static bool skip_inside(Parser *p) {
+  static const char *const words[] = {
+      "return", "typeof", "case",  "do", "else",  "in",  "instanceof", "new",
+      "delete", "void",   "throw", "if", "while", "for", "with"};
+  enum { WORDS = sizeof words / sizeof *words, HEADS = WORDS - 4 };
+  const char *end = is(p, "(") ? ")" : is(p, "[") ? "]" : "}";
+  bool spread = false;
+  // A slash divides after an operand, and starts an expression elsewhere.
+  bool operand = false, member = false, head = false;
+  enter(p);
+  advance(p);
+  while (!is(p, end)) {
+    bool named = member, condition = head;
+    member = head = false;
+    if (is(p, "(") || is(p, "[") || is(p, "{")) {
+      operand = !is(p, "{") && !condition;
+      skip_group(p);
+      continue;
+    }
+    if (p->t.kind == END || is(p, ")") || is(p, "]") || is(p, "}"))
+      error(p, "unbalanced brackets");
+    if (is(p, "`")) {
+      while (*template_text(p) == '$')
+        skip_inside(p);
+      operand = true;
+    } else if ((is(p, "/") || is(p, "/=")) && !operand) {
+      regex_end(p);
+      operand = true;
+    } else if (p->t.kind == PUNCT) {
+      spread |= is(p, "...");
+      member = is(p, ".") || is(p, "?.");
+      operand = operand && (is(p, "++") || is(p, "--"));
+    } else {
+      int word = named || p->t.kind != ID ? WORDS : 0;
+      while (word < WORDS && !is(p, words[word]))
+        word++;
+      operand = word == WORDS;
+      head = !operand && word >= HEADS;
+    }
+    advance(p);
+  }
+  p->depth--;
+  return spread;
+}
+static bool skip_group(Parser *p) {
+  if (!is(p, "(") && !is(p, "[") && !is(p, "{"))
+    error(p, "expected bracket");
+  bool spread = skip_inside(p);
+  advance(p);
+  return spread;
+}
+// Ask about the text ahead without moving. Text that is wrong gives 0, and is
+// reported when it is compiled.
+static int ahead(Parser *p, int (*look)(Parser *)) {
+  jmp_buf fail, *outer = p->fail;
+  Token at = p->t;
+  int depth = p->depth;
+  volatile int result = 0;
+  bool guessing = p->guessing;
+  p->fail = &fail;
+  p->guessing = true;
+  if (!setjmp(fail))
+    result = look(p);
+  p->fail = outer;
+  p->guessing = guessing;
+  p->t = at;
+  p->depth = depth;
+  if (p->c->failed)
+    longjmp(*outer, 1);
+  return result;
 }
 static Op expr(Parser *, int);
 static void statement(Parser *);
+static void template(Parser *p) {
+  for (bool first = true, more = true; more; first = false) {
+    const char *text = p->t.next, *end = template_text(p);
+    emit_text(p, text, end);
+    if (!first)
+      op(p, OP_ADD);
+    more = *end == '$';
+    advance(p);
+    if (more) {
+      expr(p, 1);
+      if (!is(p, "}"))
+        error(p, "}");
+      op(p, OP_TEXT);
+      op(p, OP_ADD);
+    }
+  }
+}
 static void body(Parser *p) {
   expect(p, "{");
   while (!eat(p, "}"))
@@ -405,8 +598,7 @@ static void hoist_declarations(Parser *p) {
   }
   for (int i = p->hoist; i < f->count; i++) {
     Ins *ins = sorted + i;
-    if ((ins->op == OP_JUMP || ins->op == OP_JF || ins->op == OP_JT ||
-         ins->op == OP_TRY || ins->op == OP_PRESENT) &&
+    if (((ins->op >= OP_JUMP && ins->op <= OP_TRY) || ins->op == OP_PRESENT) &&
         ins->i < f->count)
       ins->i = f->ins[ins->i].line;
   }
@@ -424,6 +616,7 @@ static Signature function(Parser *p, const char *start, Obj *name, bool arrow,
   Symbol *saved = p->symbols;
   Code *outer = p->code;
   Loop *loop = p->loop;
+  Finally *finally = p->finally;
   int scope = p->scope, tries = p->tries, hoist = p->hoist;
   p->functions++;
   op(p, OP_FN);
@@ -433,6 +626,7 @@ static Signature function(Parser *p, const char *start, Obj *name, bool arrow,
   last(p)->fn = f;
   p->code = f;
   p->loop = NULL;
+  p->finally = NULL;
   p->scope = p->tries = p->hoist = 0;
   Symbol *recursive = name ? bind_type(p, name, TY_ANY, false) : NULL;
   if (!single)
@@ -483,6 +677,7 @@ static Signature function(Parser *p, const char *start, Obj *name, bool arrow,
   p->code = outer;
   p->scope = scope;
   p->loop = loop;
+  p->finally = finally;
   p->tries = tries;
   p->hoist = hoist;
   return sig;
@@ -518,7 +713,7 @@ static void check_arity(Parser *p, Signature sig, int count) {
   if (count != expected) {
     fail(p->c, "TypeError", "%s:%d: expected %d arguments, got %d", p->file,
          p->t.line, expected, count);
-    longjmp(p->fail, 1);
+    longjmp(*p->fail, 1);
   }
 }
 static int arguments(Parser *p, Signature sig) {
@@ -575,15 +770,13 @@ static void collection(Parser *p, bool arr) {
         expr(p, 1);
         expect(p, "]");
       } else if (p->t.kind == STRING) {
-        int len;
-        char *s = literal(p, &len);
-        proto = !strcmp(s, "__proto__");
-        emit(p, OP_STR, len, s);
+        literal(p);
+        proto = !strcmp(last(p)->s, "__proto__");
       } else if (p->t.kind == NUMBER) {
         const char *digits = p->t.start;
-        V text = number_string(p->c, scan_number(&digits), 10);
+        V text = number_string(p->c, number(p, &digits), 10);
         if (text.tag != STR)
-          longjmp(p->fail, 1);
+          longjmp(*p->fail, 1);
         emit(p, OP_STR, (int)text.o->len, copy(p, text.o->str, text.o->len));
         advance(p);
       } else {
@@ -658,9 +851,15 @@ static Op primary(Parser *p) {
     return ref;
   }
   if (eat(p, "delete")) {
-    if (expr(p, 15) != OP_GET)
+    Op target = expr(p, 15);
+    if (target != OP_GET && target != OP_CHAIN)
       error(p, "delete requires property");
     last(p)->op = OP_DEL;
+    if (target == OP_CHAIN) {
+      int end = op(p, OP_DEFAULT); // nothing there to delete
+      emit(p, OP_BOOL, 1, NULL);
+      patch(p, end);
+    }
     p->callee = (Signature){0};
     p->value = TY_BOOLEAN;
     return ref;
@@ -679,6 +878,7 @@ static Op primary(Parser *p) {
     return ref;
   }
   bool construct = eat(p, "new");
+  int first = p->code->count, chain = -1;
   const char *start = p->t.start;
   if (is(p, "(") && arrow_params(p)) {
     callee = function(p, start, NULL, true, NULL);
@@ -702,13 +902,14 @@ static Op primary(Parser *p) {
     op(p, OP_NUM);
     value = TY_NUMBER;
     const char *digits = p->t.start;
-    last(p)->n = scan_number(&digits);
+    last(p)->n = number(p, &digits);
     advance(p);
   } else if (p->t.kind == STRING) {
     value = TY_STRING;
-    int len;
-    char *s = literal(p, &len);
-    emit(p, OP_STR, len, s);
+    literal(p);
+  } else if (is(p, "`")) {
+    value = TY_STRING;
+    template(p);
   } else if (is(p, "true") || is(p, "false")) {
     value = TY_BOOLEAN;
     emit(p, OP_BOOL, is(p, "true"), NULL);
@@ -737,7 +938,12 @@ static Op primary(Parser *p) {
     }
   }
   for (;;) {
-    if (eat(p, ".")) {
+    if (construct && is(p, "?."))
+      error(p, "new with ?.");
+    bool optional = eat(p, "?.");
+    if (optional && !is(p, "("))
+      chain = emit(p, OP_CHAIN, chain, NULL);
+    if (optional ? p->t.kind == ID : eat(p, ".")) {
       emit_key(p, id(p));
       op(p, OP_GET);
       ref = OP_GET;
@@ -754,23 +960,38 @@ static Op primary(Parser *p) {
       construct = false;
       ref = OP_POP;
     } else if (is(p, "(")) {
-      if (ref == OP_GET)
+      if (ref == OP_CHAIN)
+        for (int i = first; i < p->code->count; i++)
+          if (p->code->ins[i].op == OP_CHAIN &&
+              p->code->ins[i].i == p->code->count)
+            p->code->ins[i].n = (int)p->code->ins[i].n | CHAIN_METHOD;
+      if (ref == OP_GET || ref == OP_CHAIN)
         last(p)->op = OP_METHOD;
       else {
         op(p, OP_UNDEF);
         op(p, OP_SWAP);
       }
+      if (optional) {
+        chain = emit(p, OP_CHAIN, chain, NULL);
+        last(p)->n = CHAIN_CALL;
+      }
       int n = arguments(p, callee);
       check_arity(p, callee, n);
       emit(p, OP_CALL, n, NULL);
       ref = OP_POP;
-      value = callee.result;
+      value = chain < 0 ? callee.result : TY_ANY;
       callee = (Signature){0};
       continue;
-    } else
+    } else if (optional)
+      error(p, "expected property after ?.");
+    else
       break;
     value = TY_ANY;
     callee = (Signature){0};
+  }
+  if (chain >= 0) {
+    link_jumps(p, chain, p->code->count);
+    ref = ref == OP_GET ? OP_CHAIN : OP_POP;
   }
   if (!p->t.newline && (is(p, "++") || is(p, "--"))) {
     value = TY_NUMBER;
@@ -784,9 +1005,10 @@ static Op primary(Parser *p) {
 static int precedence(Parser *p) {
   static const char *groups[] = {NULL,
                                  ",",
-                                 "= += -= *= /= %= &= |= ^= <<= >>= >>>= **=",
+                                 "= += -= *= /= %= &= |= ^= <<= >>= >>>= **= "
+                                 "&&= ||= ?\?=",
                                  "?",
-                                 "||",
+                                 "|| ??",
                                  "&&",
                                  "|",
                                  "^",
@@ -822,10 +1044,20 @@ static Type binary_type(Op op, Type a, Type b) {
   }
   return TY_NUMBER;
 }
+// Jump if the value settles the logical operator ahead, or drop the value.
+static int settle(Parser *p) {
+  if (*p->t.start == '?')
+    return op(p, OP_NULLISH);
+  op(p, OP_DUP);
+  int end = op(p, *p->t.start == '|' ? OP_JT : OP_JF);
+  op(p, OP_POP);
+  return end;
+}
 // A reference ends in LOAD or GET until the next operator resolves its use.
 static Op expr(Parser *p, int min) {
   enter(p);
   Op ref = primary(p);
+  bool coalesced = false, combined = false;
   for (;;) {
     int prec = precedence(p);
     if (prec < min)
@@ -839,14 +1071,16 @@ static Op expr(Parser *p, int min) {
       Ins target = reference(p, ref);
       size_t len = p->t.next - p->t.start;
       Op compound = operator(p, len - 1, OP_ADD, OP_USHR);
-      advance(p);
-      if (compound != OP_NOP) {
+      bool logical = is(p, "&&=") || is(p, "||=") || is(p, "?\?=");
+      if (compound != OP_NOP || logical) {
         if (ref == OP_GET) {
           op(p, OP_DUP2);
           op(p, OP_GET);
         } else
           emit_name(p, OP_LOAD, 0, target.literal);
       }
+      int settled = logical ? settle(p) : 0;
+      advance(p);
       int before = p->code->count;
       expr(p, 2);
       if (compound == OP_NOP && ref == OP_LOAD)
@@ -860,6 +1094,17 @@ static Op expr(Parser *p, int min) {
         op(p, OP_SET);
       else
         emit_name(p, OP_STORE, 0, target.literal);
+      if (logical) {
+        int end = op(p, OP_JUMP);
+        patch(p, settled);
+        for (int i = 0; i < 2 && ref == OP_GET; i++) {
+          op(p, OP_SWAP); // drop the object and the key
+          op(p, OP_POP);
+        }
+        patch(p, end);
+        if (left != p->value)
+          p->value = TY_ANY;
+      }
     } else if (prec == 3) {
       advance(p);
       int no = op(p, OP_JF);
@@ -875,11 +1120,14 @@ static Op expr(Parser *p, int min) {
         p->value = TY_ANY;
       patch(p, end);
     } else if (prec <= 5) {
+      bool coalesce = is(p, "??");
+      coalesced |= coalesce;
+      combined |= !coalesce;
+      if (coalesced && combined)
+        error(p, "?? needs parentheses beside || and &&");
+      int end = settle(p);
       advance(p);
-      op(p, OP_DUP);
-      int end = op(p, prec == 4 ? OP_JT : OP_JF);
-      op(p, OP_POP);
-      expr(p, prec + 1);
+      expr(p, coalesce ? 6 : prec + 1);
       if (left != p->value)
         p->value = TY_ANY;
       patch(p, end);
@@ -963,15 +1211,46 @@ static void leave(Parser *p) {
   emit(p, OP_LEAVE, p->scope, NULL);
   p->scope = p->code->ins[p->scope - 1].i;
 }
-static void link_jumps(Parser *p, int j, int dest) {
-  while (j >= 0) {
-    Ins *i = p->code->ins + j;
-    j = i->i;
-    i->i = dest;
+static Loop open_loop(Parser *p, int kind) {
+  return (Loop){.outer = p->loop,
+                .kind = kind,
+                .depth = p->loop ? p->loop->depth + 1 : 0,
+                .breaks = -1,
+                .continues = -1,
+                .scope = p->scope,
+                .tries = p->tries};
+}
+// Go where break or continue leads, or return the value on the stack if there
+// is no loop. A finally block on the way comes first, and goes on from there.
+static void jump_out(Parser *p, Loop *l, bool again) {
+  Finally *f = p->finally;
+  if (f && l && l->depth > (f->loop ? f->loop->depth : -1))
+    f = NULL;
+  if (!f && !l) {
+    op(p, OP_RETURN);
+    return;
   }
+  for (int i = f ? f->tries : l->tries; i < p->tries; i++)
+    op(p, OP_ENDTRY);
+  for (int i = p->scope, end = f ? f->scope : l->scope; i != end;
+       i = p->code->ins[i - 1].i)
+    emit(p, OP_LEAVE, i, NULL);
+  int *head;
+  if (!f)
+    head = again ? &l->continues : &l->breaks;
+  else {
+    int way = l ? LEAVE_LOOP + 2 * l->depth + again : LEAVE_RETURNING;
+    if (l)
+      op(p, OP_UNDEF);
+    op(p, OP_NUM);
+    last(p)->n = way;
+    f->ways[way] = true;
+    head = &f->entries;
+  }
+  *head = emit(p, OP_JUMP, *head, NULL);
 }
 static void loop_body(Parser *p, int next, bool post) {
-  Loop loop = {p->loop, -1, -1, p->scope, p->tries};
+  Loop loop = open_loop(p, LOOP);
   p->loop = &loop;
   statement(p);
   if (post) {
@@ -993,7 +1272,7 @@ static void for_each(Parser *p, int kind, Obj *name, bool values) {
     predeclare(p, name);
   expr(p, 1);
   expect(p, ")");
-  op(p, values ? OP_REQUIRE_ARRAY : OP_KEYS);
+  op(p, values ? OP_ITEMS : OP_KEYS);
   define_name(p, 0, items);
   op(p, OP_NUM);
   last(p)->n = 0;
@@ -1082,6 +1361,184 @@ static void for_loop(Parser *p) {
     patch(p, done);
   leave(p);
 }
+static bool at_label(Parser *p) {
+  return p->t.kind == ID && *skip_space(p->t.next) == ':';
+}
+static void labelled(Parser *p) {
+  Loop here = open_loop(p, LABEL);
+  here.label = id(p);
+  advance(p);
+  for (Loop *l = p->loop; l; l = l->outer)
+    if (l->label == here.label)
+      error(p, "label is in use");
+  Token at = p->t;
+  while (at_label(p)) {
+    advance(p);
+    advance(p);
+  }
+  here.repeats = is(p, "for") || is(p, "while") || is(p, "do");
+  p->t = at;
+  p->loop = &here;
+  statement(p);
+  link_jumps(p, here.breaks, p->code->count);
+  p->loop = here.outer;
+}
+static void leave_loop(Parser *p, bool again) {
+  Obj *label = p->t.kind == ID && !p->t.newline ? id(p) : NULL;
+  Loop *l = p->loop, *loop = NULL; // the loop inside of l
+  for (; l; l = l->outer) {
+    if (l->kind == LOOP)
+      loop = l;
+    if (label ? l->label == label
+              : l->kind == LOOP || (l->kind == SWITCH && !again))
+      break;
+  }
+  if (!l || (label && again && !l->repeats))
+    error(p, label ? "no such label" : "outside loop");
+  jump_out(p, again ? loop : l, again);
+}
+// Tests and bodies alternate. The value waits on the stack between tests, and
+// each body starts by falling out of the one before.
+static void switch_statement(Parser *p) {
+  paren(p);
+  scope(p);
+  Loop here = open_loop(p, SWITCH);
+  p->loop = &here;
+  int next = op(p, OP_JUMP), otherwise = -1;
+  expect(p, "{");
+  while (!eat(p, "}")) {
+    if (eat(p, "case")) {
+      int fall = op(p, OP_JUMP);
+      patch(p, next);
+      op(p, OP_DUP);
+      expr(p, 1);
+      op(p, OP_SAME);
+      next = op(p, OP_JF);
+      op(p, OP_POP);
+      patch(p, fall);
+      expect(p, ":");
+    } else if (is(p, "default") && otherwise < 0) {
+      advance(p);
+      expect(p, ":");
+      otherwise = p->code->count;
+    } else
+      error(p, "expected case");
+    while (!is(p, "case") && !is(p, "default") && !is(p, "}"))
+      statement(p);
+  }
+  here.breaks = emit(p, OP_JUMP, here.breaks, NULL);
+  patch(p, next);
+  op(p, OP_POP);
+  if (otherwise >= 0)
+    emit(p, OP_JUMP, otherwise, NULL);
+  link_jumps(p, here.breaks, p->code->count);
+  p->loop = here.outer;
+  leave(p);
+}
+static void catch_clause(Parser *p) {
+  scope(p);
+  if (eat(p, "(")) {
+    Obj *caught = id(p);
+    bind_type(p, caught, TY_ANY, false);
+    define_name(p, 0, caught);
+    expect(p, ")");
+  } else
+    op(p, OP_POP);
+  body(p);
+  leave(p);
+}
+static void block(Parser *p) {
+  scope(p);
+  body(p);
+  leave(p);
+}
+// Every way out of the statement enters the block with a value and the way.
+// Both are kept in a scope, so that leaving the block early drops them.
+static void finally_block(Parser *p, Finally *f) {
+  Obj *value = share(p, "#value", 6), *way = share(p, "#way", 4);
+  bool discard = p->discard;
+  scope(p);
+  define_name(p, 0, way);
+  define_name(p, 0, value);
+  p->discard = true;
+  block(p);
+  p->discard = discard;
+  for (int i = LEAVE_THROWING; i < LEAVE_LOOP + 2 * NESTING + 2; i++) {
+    if (!f->ways[i])
+      continue;
+    emit_name(p, OP_LOAD, 0, way);
+    op(p, OP_NUM);
+    last(p)->n = i;
+    op(p, OP_SAME);
+    int other = op(p, OP_JF);
+    if (i < LEAVE_LOOP)
+      emit_name(p, OP_LOAD, 0, value);
+    Loop *l = i < LEAVE_LOOP ? NULL : p->loop;
+    while (l && l->depth != (i - LEAVE_LOOP) / 2)
+      l = l->outer;
+    if (i == LEAVE_THROWING)
+      op(p, OP_THROW);
+    else
+      jump_out(p, l, l && (i - LEAVE_LOOP) % 2);
+    patch(p, other);
+  }
+  leave(p);
+}
+enum { CATCH = 1, FINALLY = 2 };
+static int try_parts(Parser *p) {
+  skip_group(p);
+  int parts = 0;
+  if (eat(p, "catch")) {
+    parts = CATCH;
+    if (is(p, "("))
+      skip_group(p);
+    skip_group(p);
+  }
+  return parts | (is(p, "finally") ? FINALLY : 0);
+}
+static void try_statement(Parser *p) {
+  int parts = ahead(p, try_parts), always = 0;
+  Finally f = {.outer = p->finally,
+               .loop = p->loop,
+               .entries = -1,
+               .scope = p->scope,
+               .tries = p->tries,
+               .ways[LEAVE_THROWING] = true};
+  if (parts & FINALLY) {
+    always = op(p, OP_TRY);
+    p->finally = &f;
+    p->tries++;
+  }
+  if (parts == FINALLY)
+    block(p);
+  else {
+    int handler = op(p, OP_TRY);
+    p->tries++;
+    block(p);
+    p->tries--;
+    op(p, OP_ENDTRY);
+    int end = op(p, OP_JUMP);
+    patch(p, handler);
+    expect(p, "catch");
+    catch_clause(p);
+    patch(p, end);
+  }
+  if (!(parts & FINALLY))
+    return;
+  p->finally = f.outer;
+  p->tries = f.tries;
+  op(p, OP_ENDTRY);
+  op(p, OP_UNDEF);
+  op(p, OP_NUM);
+  last(p)->n = LEAVE_NORMALLY;
+  f.entries = emit(p, OP_JUMP, f.entries, NULL);
+  patch(p, always);
+  op(p, OP_NUM);
+  last(p)->n = LEAVE_THROWING;
+  link_jumps(p, f.entries, p->code->count);
+  expect(p, "finally");
+  finally_block(p, &f);
+}
 static void statement(Parser *p) {
   enter(p);
   const char *start = p->t.start;
@@ -1090,11 +1547,9 @@ static void statement(Parser *p) {
     bindings(p, kind, id(p));
     semi(p);
   } else if (eat(p, ";")) {
-  } else if (is(p, "{")) {
-    scope(p);
-    body(p);
-    leave(p);
-  } else if (eat(p, "function")) {
+  } else if (is(p, "{"))
+    block(p);
+  else if (eat(p, "function")) {
     Obj *name = id(p);
     Signature sig = function(p, start, name, false, NULL);
     bind_type(p, name, TY_ANY, false)->signature = sig;
@@ -1127,18 +1582,13 @@ static void statement(Parser *p) {
   else if (eat(p, "for"))
     for_loop(p);
   else if (is(p, "continue") || is(p, "break")) {
-    Loop *l = p->loop;
-    if (!l)
-      error(p, "outside loop");
-    int *head = is(p, "break") ? &l->breaks : &l->continues;
+    bool again = is(p, "continue");
     advance(p);
-    for (int i = l->tries; i < p->tries; i++)
-      op(p, OP_ENDTRY);
-    for (int i = p->scope; i != l->scope; i = p->code->ins[i - 1].i)
-      emit(p, OP_LEAVE, i, NULL);
-    *head = emit(p, OP_JUMP, *head, NULL);
+    leave_loop(p, again);
     semi(p);
-  } else if (eat(p, "return")) {
+  } else if (eat(p, "switch"))
+    switch_statement(p);
+  else if (eat(p, "return")) {
     if (p->code->script)
       error(p, "return outside function");
     p->returned = true;
@@ -1148,7 +1598,7 @@ static void statement(Parser *p) {
     else
       expr(p, 1);
     check_type(p, p->current.result, p->value);
-    op(p, OP_RETURN);
+    jump_out(p, NULL, false);
     semi(p);
   } else if (eat(p, "throw")) {
     if (p->t.newline)
@@ -1156,37 +1606,21 @@ static void statement(Parser *p) {
     expr(p, 1);
     op(p, OP_THROW);
     semi(p);
-  } else if (eat(p, "try")) {
-    int handler = op(p, OP_TRY);
-    p->tries++;
-    scope(p);
-    body(p);
-    leave(p);
-    p->tries--;
-    op(p, OP_ENDTRY);
-    int end = op(p, OP_JUMP);
-    patch(p, handler);
-    expect(p, "catch");
-    scope(p);
-    if (eat(p, "(")) {
-      Obj *caught = id(p);
-      bind_type(p, caught, TY_ANY, false);
-      define_name(p, 0, caught);
-      expect(p, ")");
-    } else
-      op(p, OP_POP);
-    body(p);
-    leave(p);
-    patch(p, end);
-  } else {
+  } else if (eat(p, "try"))
+    try_statement(p);
+  else if (at_label(p))
+    labelled(p);
+  else {
     expr(p, 1);
-    op(p, p->code->script ? OP_RESULT : OP_POP);
+    op(p, p->code->script && !p->discard ? OP_RESULT : OP_POP);
     semi(p);
   }
   p->depth--;
 }
 static bool parse(Parser *p, const char *src, size_t len) {
-  if (setjmp(p->fail))
+  jmp_buf fail;
+  p->fail = &fail;
+  if (setjmp(fail))
     return false;
   if (len > INT_MAX || memchr(src, 0, len))
     error(p, "invalid source");

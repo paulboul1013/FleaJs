@@ -351,6 +351,9 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     case OP_VOID:
       TOP = unary(c, in.op, TOP, in.line);
       break;
+    case OP_TEXT:
+      TOP = tostring(c, TOP);
+      break;
     case OP_JUMP:
       pc = n;
       break;
@@ -361,6 +364,23 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     case OP_JT:
       if (truth(POP()))
         pc = n;
+      break;
+    case OP_DEFAULT:
+    case OP_NULLISH:
+      if (TOP.tag == UNDEF || (TOP.tag == NIL && in.op == OP_NULLISH))
+        sp--;
+      else
+        pc = n;
+      break;
+    case OP_CHAIN:
+      if (TOP.tag > NIL)
+        break;
+      pc = n;
+      if ((int)in.n & CHAIN_CALL)
+        sp--;
+      TOP = JS_UNDEFINED;
+      if ((int)in.n & CHAIN_METHOD)
+        PUSH(JS_UNDEFINED);
       break;
     case OP_TRY:
       if (hp == hcap) {
@@ -383,9 +403,8 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     case OP_RETURN:
       result = POP();
       goto done;
-    case OP_REQUIRE_ARRAY:
-      if (TOP.tag != OBJ || (!TOP.o->array && TOP.o->kind != ARGUMENTS_OBJECT))
-        JS_ThrowTypeError(c, "for-of requires an array");
+    case OP_ITEMS:
+      TOP = items(c, TOP);
       break;
     case OP_KEYS:
       a = POP();
