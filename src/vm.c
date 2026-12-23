@@ -7,11 +7,53 @@ static V scope(Ctx *c, V outer) {
     v.o->env = outer;
   return v;
 }
+// Declare names that must not be used until their DEF has run.
+static void declare(Ctx *c, V env, Obj **names) {
+  for (; names && *names; names++) {
+    Prop *p = define_key(c, env, name_key(*names));
+    if (!p)
+      return;
+    *p = (Prop){.key = p->key, .get = JS_NULL, .hidden = p->hidden};
+  }
+}
+// Scripts share the global object. None may repeat a let or const.
+static void declare_script(Ctx *c, Code *code) {
+  Obj **lists[] = {code->names, code->vars};
+  for (int i = 0; i < 2; i++)
+    for (Obj **name = lists[i]; name && *name; name++) {
+      Prop *p = own_key(c->global, name_key(*name));
+      if (p && p->lexical) {
+        fail(c, "SyntaxError", "Identifier '%s' has already been declared",
+             (*name)->str);
+        return;
+      }
+    }
+  for (Obj **name = code->names; name && *name; name++) {
+    Prop *p = own_key(c->global, name_key(*name));
+    if (p && p->fixed)
+      continue; // DEF assigns to it
+    declare(c, c->global, (Obj *[]){*name, NULL});
+    p = own_key(c->global, name_key(*name));
+    if (p)
+      p->lexical = true;
+  }
+}
+static void check_set(Ctx *c, Prop *p) {
+  if (p && is_unset(p))
+    fail(c, "ReferenceError", "Cannot access '%s' before initialization",
+         key_name(p->key)->str);
+}
 static V resolve(Ctx *c, V env, Key name) {
-  for (V v = env; v.tag == OBJ; v = v.o->env)
-    if (own_key(v, name))
+  for (V v = env; v.tag == OBJ; v = v.o->env) {
+    Prop *p = own_key(v, name);
+    if (p) {
+      check_set(c, p);
       return v;
-  return lookup(c, c->global, name) ? c->global : JS_UNDEFINED;
+    }
+  }
+  Prop *p = lookup(c, c->global, name);
+  check_set(c, p);
+  return p ? c->global : JS_UNDEFINED;
 }
 static Prop *variable(Ctx *c, V env, Key name) {
   for (V v = env; v.tag == OBJ; v = v.o->env) {
@@ -122,7 +164,9 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
     for (int i = 0; i < code->argc; i++)
       put_key(c, env, name_key(code->params[i]),
               i < argc ? args[i] : JS_UNDEFINED);
-  }
+    declare(c, env, code->names);
+  } else
+    declare_script(c, code);
   V local = env, result = JS_UNDEFINED;
   int pc = 0, sp = 0, hp = 0, cap = 32, hcap = 0;
   Handler *handlers = NULL;
@@ -208,12 +252,14 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       break;
     case OP_ENTER:
       env = scope(c, env);
+      declare(c, env, in.names);
       break;
     case OP_LEAVE:
       env = env.o->env;
       break;
     case OP_BODY:
       env = local = scope(c, env);
+      declare(c, env, in.names);
       break;
     case OP_SWAP:
       a = POP();
@@ -225,10 +271,12 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
       Prop *p = variable(c, env, name_key(in.literal));
       if (!p && !n)
         fail(c, "ReferenceError", "%s is not defined", in.literal->str);
-      // Only the global object can hold a getter.
-      PUSH(!p                  ? JS_UNDEFINED
-           : p->get.tag == OBJ ? call(c, p->get, c->global, 0, NULL)
-                               : p->value);
+      // Only the global object can hold a real getter.
+      if (p && p->get.tag != UNDEF) {
+        check_set(c, p);
+        PUSH(c->failed ? JS_UNDEFINED : call(c, p->get, c->global, 0, NULL));
+      } else
+        PUSH(p ? p->value : JS_UNDEFINED);
       break;
     }
     case OP_STORE:
@@ -249,7 +297,11 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
           TOP = param->value;
       }
       Prop *p = define_key(c, a, name_key(in.literal));
-      if (p) {
+      if (p && is_unset(p)) {
+        p->value = TOP;
+        p->constant = n == 1;
+        p->get = JS_UNDEFINED;
+      } else if (p) {
         if (p->constant)
           JS_ThrowTypeError(c, "constant '%s' redeclared", in.literal->str);
         else if ((p->accessor || p->readonly) && (n == 2 || p->fixed))
@@ -258,7 +310,8 @@ V run(Ctx *c, Code *code, V parent, V self, V fn, int argc, V *args) {
           Prop variable = {.key = p->key,
                            .value = TOP,
                            .hidden = p->hidden,
-                           .constant = n == 1};
+                           .constant = n == 1,
+                           .lexical = p->lexical};
           *p = variable;
         }
       }

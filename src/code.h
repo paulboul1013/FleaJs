@@ -11,10 +11,10 @@ typedef enum {
   OP_FN,
   OP_THIS,
   OP_NOP,
-  OP_ENTER,
+  OP_ENTER, // start a scope that has the given names, all still unset
   OP_CLONE_SCOPE,
   OP_LEAVE,
-  OP_BODY, // start a scope for the body, apart from that of the parameters
+  OP_BODY, // the same for a function body, apart from its parameters
   OP_SWAP,
   OP_LOAD,
   OP_STORE,
@@ -104,6 +104,7 @@ typedef struct {
     double n;
     char *s;
     Code *fn;
+    Obj **names; // of ENTER and BODY, up to a NULL, held by their DEFs
   };
 } Ins; // STR s, i=length or literal, REGEX s=pattern\0flags\0, BOOL i=value,
        // CALL/NEW i=argc, LOAD/STORE/DEF/UPDATE literal=variable name
@@ -114,6 +115,8 @@ struct Code {
   Ins *ins;
   int count, cap;
   Obj *name, **params; // rooted
+  Obj **names;         // that are unset at first, as in Ins
+  Obj **vars;          // of a script: names that let must not have taken
   int argc, arity;     // params to bind on entry, and those a caller must give
   bool arrow, script, method, split; // has an OP_BODY
   const char *source; // text of the function, kept in the strings of its owner

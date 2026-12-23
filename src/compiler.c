@@ -51,11 +51,28 @@ typedef struct {
   struct Symbol *params;
   Type result;
   bool typed, rest;
+  Obj *repeated; // the name of two parameters, as only some functions may have
   int count, required;
 } Signature;
+// How a name is declared, or that it is only assigned to. DEF knows the kinds
+// up to VAR_IF_MISSING, and treats the others like let.
+enum {
+  ASSIGNED = -1,
+  LET,
+  CONST,
+  VAR,
+  VAR_IF_MISSING,
+  PARAM,
+  CAUGHT,         // the only name of a catch clause
+  BLOCK_FUNCTION, // elsewhere a function is a VAR
+  OWN_NAME        // of a function expression, which any other replaces
+};
 typedef struct Symbol {
   struct Symbol *prev, *allocated;
+  struct Symbol *outer; // the next of the same name
   Obj *name;
+  int kind, position; // the number of instructions before it
+  bool unset;         // until its DEF has run
   Type type, inferred;
   bool annotated;
   Signature signature;
@@ -74,11 +91,12 @@ typedef struct {
   // those that were found to.
   const char *plain;
   int patterns;
-  int depth, scope, tries, hoist, functions;
-  bool discard; // statement values, as in a finally block
+  int depth, scope, tries, functions;
+  int hoist, inner; // instructions to move, and those among them in blocks
+  bool discard;     // statement values, as in a finally block
   Loop *loop;
   Finally *finally;
-  Symbol *symbols, *allocated;
+  Symbol *symbols, *vars, *allocated; // vars has those of kind VAR
   Type value;
   Signature callee, current;
   bool returned;
@@ -313,27 +331,60 @@ static void check_type(Parser *p, Type expected, Type actual) {
     longjmp(*p->fail, 1);
   }
 }
-static Symbol *lookup_symbol(Parser *p, Obj *name) {
-  for (Symbol *s = p->symbols; s; s = s->prev)
-    if (name == s->name)
-      return s;
-  return NULL;
+// Take the symbols off a list down to the given one.
+static void drop_symbols(Symbol **list, Symbol *last) {
+  for (Symbol *s; (s = *list) != last; *list = s->prev)
+    if (s->name)
+      s->name->symbol = s->outer;
+}
+static _Noreturn void repeated(Parser *p, Obj *name) {
+  char text[128];
+  snprintf(text, sizeof text, "Identifier '%s' has already been declared",
+           name->str);
+  error(p, text);
+}
+// A var belongs to the function, so it also meets the names of the blocks it
+// is in. A later let there meets the var.
+static void check_repeated(Parser *p, Obj *name, int kind) {
+  for (Symbol *s = name->symbol; s && s->owner == p->code; s = s->outer) {
+    if (s->kind == OWN_NAME)
+      return;
+    bool var = s->kind == VAR, allowed;
+    if (kind == VAR)
+      allowed = var || s->kind == PARAM || s->kind == CAUGHT;
+    else if (var)
+      allowed = s->position < p->scope;
+    else
+      allowed = s->scope != p->scope || (kind == PARAM && s->kind == PARAM) ||
+                (kind == BLOCK_FUNCTION && s->kind == kind && p->c->compat);
+    if (!allowed)
+      repeated(p, name);
+    if (var || (kind != VAR && s->scope == p->scope))
+      return; // since that one was compared to the others
+  }
 }
 // Keep shadowing declarations as well as annotated bindings. The parser
 // owns these records only until compilation finishes (including on error).
-static Symbol *bind_type(Parser *p, Obj *name, Type type, bool var) {
-  Symbol **link = &p->symbols;
-  if (var)
-    while (*link && (*link)->owner == p->code && (*link)->scope)
-      link = &(*link)->prev;
+static Symbol *bind_type(Parser *p, Obj *name, Type type, int kind) {
+  bool var = kind == VAR;
+  Symbol **link = var ? &p->vars : &p->symbols, *none = NULL, **same = &none;
+  if (name) {
+    check_repeated(p, name, kind);
+    same = &name->symbol;
+  }
+  while (var && *same && (*same)->owner == p->code && (*same)->scope)
+    same = &(*same)->outer;
   Symbol *s = resize(p, NULL, sizeof *s);
   *s = (Symbol){.prev = *link,
                 .allocated = p->allocated,
+                .outer = *same,
                 .name = name,
                 .type = type,
+                .kind = kind,
+                .position = p->code->count,
                 .scope = var ? 0 : p->scope,
                 .owner = p->code};
-  p->allocated = *link = s;
+  p->allocated = *link = *same = s;
   return s;
 }
 static unsigned hex(Parser *p, const char **ptr, int n) {
@@ -582,9 +633,32 @@ static void body(Parser *p) {
   while (!eat(p, "}"))
     statement(p);
 }
+// List the names in the current scope that start out unset, or only parameters
+// among them or only others. Of p->vars, list all.
+static Obj **unset_names(Parser *p, Symbol *from, bool params, bool others) {
+  Obj **names = NULL;
+  for (int round = 0, n = 0; round < 2; round++) {
+    if (round) {
+      if (!n)
+        break;
+      names = (Obj **)(void *)copy(p, NULL, sizeof(Obj *) * (size_t)(n + 1));
+      names[n] = NULL;
+    }
+    for (Symbol *s = from; s && s->owner == p->code && s->scope == p->scope;
+         s = s->prev)
+      if ((s->unset || s->kind == VAR) &&
+          (s->kind == PARAM ? params : others)) {
+        if (round)
+          names[--n] = s->name;
+        else
+          n++;
+      }
+  }
+  return names;
+}
 // Declaration triples live at their source position until all branches
-// are patched. Move them to the front, though after the code for parameters,
-// and translate absolute targets once.
+// are patched. Move them to the start of their function, though after the code
+// for parameters, or of their block. Translate absolute targets once.
 static void hoist_declarations(Parser *p, int prologue) {
   Code *f = p->code;
   // A break or continue may precede the first declaration in its block.
@@ -593,26 +667,36 @@ static void hoist_declarations(Parser *p, int prologue) {
     Ins *i = &f->ins[pc];
     if (i->op == OP_LEAVE && i->i && f->ins[i->i - 1].op == OP_NOP)
       i->op = OP_NOP;
+    // The block no longer needs to know its parent. Count its triples there.
+    else if (i->op == OP_ENTER)
+      i->i = 0;
+    else if (i->op == OP_FN && i->i > 1)
+      f->ins[i->i - 2].i += 3;
   }
   if (!p->hoist)
     return;
   Ins *sorted = resize(p, NULL, sizeof(Ins) * f->count);
-  int front = prologue, body_start = prologue + p->hoist;
+  int front = prologue, body_start = prologue + p->hoist - p->inner;
   memcpy(sorted, f->ins, sizeof(Ins) * prologue);
   for (int pc = 0; pc < prologue; pc++)
     f->ins[pc].line = pc;
   for (int pc = prologue; pc < f->count;) {
     Ins *i = f->ins + pc;
     int target = body_start;
-    if ((i->op == OP_FN || i->op == OP_UNDEF) && i->i == 1) {
+    if ((i->op == OP_FN || i->op == OP_UNDEF) && i->i) {
+      int *next = i->i > 1 ? &f->ins[i->i - 2].i : &front;
       i->i = 0;
-      memcpy(sorted + front, i, 3 * sizeof(Ins));
-      front += 3;
+      memcpy(sorted + *next, i, 3 * sizeof(Ins));
+      *next += 3;
       pc += 3;
     } else {
-      sorted[body_start] = *i;
+      sorted[body_start++] = *i;
       pc++;
-      body_start++;
+      if (i->op == OP_ENTER) {
+        int room = i->i;
+        i->i = body_start; // where the next of its triples goes
+        body_start += room;
+      }
     }
     // After copying the original line, reuse this field as a relocation table.
     i->line = target;
@@ -646,11 +730,11 @@ static Signature function(Parser *p, const char *start, Obj *name, bool arrow,
   p->returned = false;
   Signature sig = {0};
   Symbol **param = &sig.params;
-  Symbol *saved = p->symbols;
+  Symbol *saved = p->symbols, *vars = p->vars;
   Code *outer = p->code;
   Loop *loop = p->loop;
   Finally *finally = p->finally;
-  int scope = p->scope, tries = p->tries, hoist = p->hoist;
+  int scope = p->scope, tries = p->tries, hoist = p->hoist, inner = p->inner;
   p->functions++;
   op(p, OP_FN);
   Code *f = resize(p, NULL, sizeof(*f));
@@ -660,8 +744,8 @@ static Signature function(Parser *p, const char *start, Obj *name, bool arrow,
   p->code = f;
   p->loop = NULL;
   p->finally = NULL;
-  p->scope = p->tries = p->hoist = 0;
-  Symbol *recursive = name ? bind_type(p, name, TY_ANY, false) : NULL;
+  p->scope = p->tries = p->hoist = p->inner = 0;
+  Symbol *recursive = name ? bind_type(p, name, TY_ANY, OWN_NAME) : NULL;
   if (!single)
     expect(p, "(");
   int closures = p->functions;
@@ -684,7 +768,7 @@ static Signature function(Parser *p, const char *start, Obj *name, bool arrow,
         simple = single || !is(p, "=");
         if (simple) {
           f->params[f->argc++] = hold(arg);
-          *param = bind_type(p, arg, type, false);
+          *param = bind_type(p, arg, type, PARAM);
           (*param)->annotated = typed;
         } else
           p->t = at;
@@ -693,7 +777,7 @@ static Signature function(Parser *p, const char *start, Obj *name, bool arrow,
       if (!simple) {
         sig.rest = eat(p, "...");
         Ins fetch = {.op = sig.rest ? OP_REST : OP_ARG, .i = sig.count};
-        optional |= element(p, 0, &fetch, 1, sig.rest, param) || sig.rest;
+        optional |= element(p, PARAM, &fetch, 1, sig.rest, param) || sig.rest;
         if (sig.rest && !is(p, ")"))
           error(p, "rest parameter is not last");
       }
@@ -704,6 +788,13 @@ static Signature function(Parser *p, const char *start, Obj *name, bool arrow,
     } while (!single && eat(p, ",") && !is(p, ")"));
     if (!single)
       expect(p, ")");
+    for (Symbol *s = p->symbols; s && s->owner == f; s = s->prev) {
+      if (!s->outer || s->outer->owner != f || s->outer->kind != PARAM)
+        continue;
+      if (!simple || arrow || !p->c->compat)
+        repeated(p, s->name);
+      sig.repeated = s->name;
+    }
   }
   f->arity = sig.required;
   // A function among the parameters must not see what the body declares.
@@ -732,16 +823,21 @@ static Signature function(Parser *p, const char *start, Obj *name, bool arrow,
   p->current = parent;
   f->source = start;
   f->length = (int)(p->t.previous - start);
+  f->names = unset_names(p, p->symbols, true, !f->split);
+  if (f->split)
+    f->ins[prologue - 1].names = unset_names(p, p->symbols, false, true);
   hoist_declarations(p, prologue);
   if (f->arrow && f->needs_arguments)
     outer->needs_arguments = true;
-  p->symbols = saved;
+  drop_symbols(&p->vars, vars); // which hide parameters of the same name
+  drop_symbols(&p->symbols, saved);
   p->code = outer;
   p->scope = scope;
   p->loop = loop;
   p->finally = finally;
   p->tries = tries;
   p->hoist = hoist;
+  p->inner = inner;
   return sig;
 }
 static int arrow_params(Parser *p) {
@@ -936,7 +1032,9 @@ static void property(Parser *p) {
   if (eat(p, ":"))
     expr(p, 2);
   else if (is(p, "(")) {
-    function(p, at.start, NULL, false, NULL);
+    Obj *name = function(p, at.start, NULL, false, NULL).repeated;
+    if (name)
+      repeated(p, name);
     last(p)->fn->method = true;
   } else if (name)
     emit_name(p, OP_LOAD, 0, name);
@@ -975,8 +1073,8 @@ static Ins reference(Parser *p, Op ref) {
 }
 // Inference informs reads. Only annotations constrain writes, leaving
 // untyped JavaScript errors (including writes to const) to the VM.
-static Type write_type(Parser *p, Ins target) {
-  Symbol *s = target.op == OP_LOAD ? lookup_symbol(p, target.literal) : NULL;
+static Type write_type(Ins target) {
+  Symbol *s = target.op == OP_LOAD ? target.literal->symbol : NULL;
   return s ? s->type : TY_ANY;
 }
 static void emit_update(Parser *p, Ins target, int amount) {
@@ -987,7 +1085,7 @@ static void emit_update(Parser *p, Ins target, int amount) {
 }
 static void update(Parser *p, Op ref, int amount) {
   Ins ins = reference(p, ref);
-  check_type(p, TY_NUMBER, write_type(p, ins));
+  check_type(p, TY_NUMBER, write_type(ins));
   emit_update(p, ins, amount);
   advance(p);
 }
@@ -1000,7 +1098,7 @@ static Op primary(Parser *p) {
     int delta = is(p, "++") ? 1 : -1;
     advance(p);
     Ins ins = reference(p, expr(p, 15));
-    check_type(p, TY_NUMBER, write_type(p, ins));
+    check_type(p, TY_NUMBER, write_type(ins));
     p->value = TY_NUMBER;
     emit_update(p, ins, delta);
     return ref;
@@ -1083,7 +1181,7 @@ static Op primary(Parser *p) {
       callee = function(p, start, NULL, true, name);
       value = TY_FUNCTION;
     } else {
-      Symbol *binding = lookup_symbol(p, name);
+      Symbol *binding = name->symbol;
       if (binding) {
         value = binding->type ? binding->type : binding->inferred;
         callee = binding->signature;
@@ -1260,7 +1358,7 @@ static Op expr(Parser *p, int min) {
         p->value = binary_type(compound, left, p->value);
         op(p, compound);
       }
-      check_type(p, write_type(p, target), p->value);
+      check_type(p, write_type(target), p->value);
       if (ref == OP_GET)
         op(p, OP_SET);
       else
@@ -1326,23 +1424,29 @@ static void paren(Parser *p) {
 }
 static int declaration(Parser *p) {
   if (eat(p, "var"))
-    return 2;
+    return VAR;
   if (eat(p, "const"))
-    return 1;
+    return CONST;
   if (eat(p, "let"))
-    return 0;
-  return -1;
+    return LET;
+  return ASSIGNED;
 }
 static void define_name(Parser *p, int kind, Obj *name) {
-  if (p->scope && (kind == 0 || kind == 1))
+  if (kind > VAR_IF_MISSING)
+    kind = LET;
+  if (p->scope && (kind == LET || kind == CONST))
     p->code->ins[p->scope - 1].op = OP_ENTER;
-  emit_name(p, kind < 0 ? OP_STORE : OP_DEF, kind, name);
+  emit_name(p, kind == ASSIGNED ? OP_STORE : OP_DEF, kind, name);
   op(p, OP_POP);
 }
 static void predeclare(Parser *p, Obj *name) {
   emit(p, OP_UNDEF, 1, NULL);
-  define_name(p, 3, name);
+  define_name(p, VAR_IF_MISSING, name);
   p->hoist += 3;
+}
+// A var that has the name of a caught error next to it sets that instead.
+static int assigned_kind(int kind, Obj *name) {
+  return kind == VAR && name->symbol->kind == CAUGHT ? ASSIGNED : kind;
 }
 // Take apart the value on the stack, which stays there or, in a declaration,
 // is left as anything.
@@ -1459,8 +1563,9 @@ static bool element(Parser *p, int kind, const Ins *fetch, int n, bool rest,
     patch(p, given);
   }
   if (kind >= 0 && (name || symbol)) {
-    Symbol *s = bind_type(p, name, type, kind == 2);
+    Symbol *s = bind_type(p, name, type, kind);
     s->annotated = annotated;
+    s->unset = name && kind != VAR && kind != CAUGHT;
     if (symbol)
       *symbol = s;
   }
@@ -1471,9 +1576,9 @@ static bool element(Parser *p, int kind, const Ins *fetch, int n, bool rest,
     op(p, OP_POP);
     p->t = after;
   } else if (name) {
-    if (kind == 2)
+    if (kind == VAR)
       predeclare(p, name);
-    define_name(p, kind, name);
+    define_name(p, assigned_kind(kind, name), name);
   } else {
     op(p, OP_SET);
     op(p, OP_POP);
@@ -1497,10 +1602,11 @@ static void bindings(Parser *p, int kind) {
       continue;
     }
     Obj *name = id(p);
-    bool infer = kind == 1 && !is(p, ":");
+    bool infer = kind == CONST && !is(p, ":");
     Type type = annotation(p, false);
-    Symbol *binding = bind_type(p, name, type, kind == 2);
-    if (kind == 2)
+    Symbol *binding = bind_type(p, name, type, kind);
+    binding->unset = kind != VAR;
+    if (kind == VAR)
       predeclare(p, name);
     if (eat(p, "=")) {
       int before = p->code->count;
@@ -1510,10 +1616,10 @@ static void bindings(Parser *p, int kind) {
       if (infer)
         binding->inferred = p->value;
       binding->signature = p->callee;
-      define_name(p, kind, name);
-    } else if (kind == 1)
+      define_name(p, assigned_kind(kind, name), name);
+    } else if (kind == CONST)
       error(p, "missing initializer");
-    else if (kind != 2) {
+    else if (kind != VAR) {
       op(p, OP_UNDEF);
       define_name(p, kind, name);
     }
@@ -1524,9 +1630,13 @@ static void scope(Parser *p) {
   p->scope = emit(p, OP_NOP, p->scope, NULL) + 1;
 }
 static void leave(Parser *p) {
-  while (p->symbols && p->symbols->owner == p->code &&
-         p->symbols->scope == p->scope)
-    p->symbols = p->symbols->prev;
+  Obj **names = unset_names(p, p->symbols, true, true);
+  if (names)
+    p->code->ins[p->scope - 1].names = names;
+  Symbol *outer = p->symbols;
+  while (outer && outer->owner == p->code && outer->scope == p->scope)
+    outer = outer->prev;
+  drop_symbols(&p->symbols, outer);
   emit(p, OP_LEAVE, p->scope, NULL);
   p->scope = p->code->ins[p->scope - 1].i;
 }
@@ -1590,11 +1700,11 @@ static void for_each(Parser *p, int kind, Token head, bool values) {
   expr(p, 1);
   expect(p, ")");
   op(p, values ? OP_ITEMS : OP_KEYS);
-  define_name(p, 0, items);
+  define_name(p, LET, items);
   op(p, OP_NUM);
   last(p)->n = 0;
-  define_name(p, 0, index);
-  bool lexical = kind == 0 || kind == 1;
+  define_name(p, LET, index);
+  bool lexical = kind == LET || kind == CONST;
   int next = p->code->count;
   if (lexical) {
     int first = op(p, OP_JUMP);
@@ -1621,11 +1731,19 @@ static void for_each(Parser *p, int kind, Token head, bool values) {
   }
   Token after = p->t;
   p->t = head;
+  bool simple = p->t.kind == ID;
   element(p, kind, NULL, 0, true, NULL);
   p->t = after;
   loop_body(p, next, false);
-  if (lexical)
+  if (lexical) {
+    int turn = p->scope - 1;
     leave(p); // break
+    // What the loop goes over cannot use the names that it sets. A single
+    // name is set at once in each turn.
+    p->code->ins[p->scope - 1].names = p->code->ins[turn].names;
+    if (simple)
+      p->code->ins[turn].names = NULL;
+  }
 
   patch(p, done);
 }
@@ -1665,7 +1783,7 @@ static void for_loop(Parser *p) {
   }
   expect(p, ";");
   // Initializer closures keep the original bindings, before the first test.
-  if (kind == 0 && before_init != p->functions)
+  if (kind == LET && before_init != p->functions)
     op(p, OP_CLONE_SCOPE);
   int before_loop = p->functions;
   int start = p->code->count, done = -1;
@@ -1675,7 +1793,7 @@ static void for_loop(Parser *p) {
   }
   expect(p, ";");
   int body_jump = op(p, OP_JUMP), step = p->code->count;
-  if (kind == 0)
+  if (kind == LET)
     op(p, OP_CLONE_SCOPE);
   if (!is(p, ")")) {
     expr(p, 1);
@@ -1685,7 +1803,7 @@ static void for_loop(Parser *p) {
   emit(p, OP_JUMP, start, NULL);
   patch(p, body_jump);
   loop_body(p, step, false);
-  if (kind == 0 && before_loop == p->functions)
+  if (kind == LET && before_loop == p->functions)
     p->code->ins[step].op = OP_NOP;
   if (done >= 0)
     patch(p, done);
@@ -1770,7 +1888,7 @@ static void switch_statement(Parser *p) {
 static void catch_clause(Parser *p) {
   scope(p);
   if (eat(p, "(")) {
-    element(p, 0, NULL, 0, true, NULL);
+    element(p, p->t.kind == ID ? CAUGHT : LET, NULL, 0, true, NULL);
     expect(p, ")");
   } else
     op(p, OP_POP);
@@ -1788,8 +1906,8 @@ static void finally_block(Parser *p, Finally *f) {
   Obj *value = share(p, "#value", 6), *way = share(p, "#way", 4);
   bool discard = p->discard;
   scope(p);
-  define_name(p, 0, way);
-  define_name(p, 0, value);
+  define_name(p, LET, way);
+  define_name(p, LET, value);
   p->discard = true;
   block(p);
   p->discard = discard;
@@ -1882,14 +2000,12 @@ static void statement(Parser *p) {
   else if (eat(p, "function")) {
     Obj *name = id(p);
     Signature sig = function(p, start, name, false, NULL);
-    bind_type(p, name, TY_ANY, false)->signature = sig;
-    if (p->scope)
-      define_name(p, 0, name);
-    else {
-      last(p)->i = 1;
-      define_name(p, 2, name);
-      p->hoist += 3;
-    }
+    int kind = p->scope ? BLOCK_FUNCTION : VAR;
+    bind_type(p, name, TY_ANY, kind)->signature = sig;
+    last(p)->i = p->scope + 1;
+    define_name(p, kind, name);
+    p->hoist += 3;
+    p->inner += kind == VAR ? 0 : 3;
   } else if (eat(p, "if")) {
     paren(p);
     int no = op(p, OP_JF);
@@ -1958,6 +2074,8 @@ static bool parse(Parser *p, const char *src, size_t len) {
   advance(p);
   while (p->t.kind != END)
     statement(p);
+  p->code->names = unset_names(p, p->symbols, true, true);
+  p->code->vars = unset_names(p, p->vars, true, true);
   hoist_declarations(p, 0);
   return true;
 }
@@ -1974,6 +2092,8 @@ Code *compile(Ctx *c, const char *src, size_t len, const char *file) {
   bool ok = parse(&p, src, len);
   while (p.allocated) {
     Symbol *s = p.allocated;
+    if (s->name)
+      s->name->symbol = NULL;
     p.allocated = s->allocated;
     mem(c, s, 0);
   }

@@ -19,7 +19,11 @@ typedef struct Prop {
   // Not enumerable, not writable, not configurable, has get and set. A
   // constant is a const variable, which always throws when assigned.
   bool hidden, readonly, fixed, accessor, constant;
+  bool lexical; // a variable of a script, declared by let or const
 } Prop;
+// A variable has null for a getter until its declaration runs, so that reading
+// it takes one test for both.
+static inline bool is_unset(const Prop *p) { return p->get.tag == NIL; }
 typedef struct Code Code;
 enum {
   PLAIN_OBJECT,
@@ -53,7 +57,10 @@ struct Obj {
   };
   V proto;
   Native native;
-  Code *code;
+  union {
+    Code *code;
+    struct Symbol *symbol; // of a name, while compiling: what declares it here
+  };
   V env, self;
 };
 struct JSContext {
