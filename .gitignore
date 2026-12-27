@@ -3,6 +3,7 @@ build*/
 # Local documentation and agent files
 *.[mM][dD]
 /docs/
+/cards/
 .plumb/
 .claude/
 .agents/
